@@ -1,4 +1,5 @@
-// Pure-JS document & annotation state store with normalized 0..1 coordinates and Undo/Redo history.
+// Pure-JS document & annotation state store with normalized 0..1 coordinates, O(1) page lookup,
+// and O(1) structural-sharing delta Undo/Redo (zero full-document JSON deep clones per stroke).
 // Intentionally free of DOM and pdfjs-dist imports so it runs identically in browser and Node unit tests.
 
 function makeId(prefix = 'id') {
@@ -8,8 +9,16 @@ function makeId(prefix = 'id') {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function deepClone(obj) {
-  return JSON.parse(JSON.stringify(obj));
+function cloneAnnotationShallow(ann) {
+  if (!ann || typeof ann !== 'object') return ann;
+  const copy = { ...ann };
+  if (Array.isArray(ann.points)) {
+    copy.points = ann.points.map((p) => ({ x: p.x, y: p.y }));
+  }
+  if (Array.isArray(ann.rects)) {
+    copy.rects = ann.rects.map((r) => ({ x: r.x, y: r.y, w: r.w, h: r.h }));
+  }
+  return copy;
 }
 
 function normalizeRotation(deg) {
@@ -18,9 +27,10 @@ function normalizeRotation(deg) {
 }
 
 export class AnnotationStore {
-  constructor(maxHistory = 80) {
+  constructor(maxHistory = 120) {
     this.maxHistory = maxHistory;
     this.pages = [];
+    this._pageMap = new Map(); // pageId -> { page, index }
     this.annotationsByPage = {};
     this.formValues = {};
     this.metadata = { title: '', author: '', subject: '', keywords: '' };
@@ -28,6 +38,14 @@ export class AnnotationStore {
     this.redoStack = [];
     this.isDirty = false;
     this._listeners = new Set();
+    this._activeTx = null; // { pageId, beforeList }
+  }
+
+  _rebuildPageMap() {
+    this._pageMap.clear();
+    for (let i = 0; i < this.pages.length; i++) {
+      this._pageMap.set(this.pages[i].id, { page: this.pages[i], index: i });
+    }
   }
 
   onChange(fn) {
@@ -35,34 +53,86 @@ export class AnnotationStore {
     return () => this._listeners.delete(fn);
   }
 
-  _emit(reason = 'change') {
+  _emit(reason = 'change', meta = null) {
     for (const fn of this._listeners) {
-      fn(reason);
+      fn(reason, meta);
     }
   }
 
-  _snapshot() {
-    return deepClone({
-      pages: this.pages,
-      annotationsByPage: this.annotationsByPage,
-      formValues: this.formValues,
-      metadata: this.metadata,
-    });
-  }
-
-  _restore(snap) {
-    this.pages = deepClone(snap.pages);
-    this.annotationsByPage = deepClone(snap.annotationsByPage);
-    this.formValues = deepClone(snap.formValues);
-    this.metadata = deepClone(snap.metadata);
-  }
-
-  pushSnapshot() {
-    this.undoStack.push(this._snapshot());
+  _pushCommand(cmd) {
+    this.undoStack.push(cmd);
     if (this.undoStack.length > this.maxHistory) {
       this.undoStack.shift();
     }
     this.redoStack.length = 0;
+  }
+
+  // Shallow structural-sharing snapshot (never JSON-stringifies strokes or base64 images)
+  _shallowSnapshot() {
+    const annsCopy = {};
+    for (const [pid, list] of Object.entries(this.annotationsByPage)) {
+      annsCopy[pid] = list ? list.slice() : [];
+    }
+    return {
+      kind: 'snapshot',
+      pages: this.pages.map((p) => ({ ...p })),
+      annotationsByPage: annsCopy,
+      formValues: { ...this.formValues },
+      metadata: { ...this.metadata },
+    };
+  }
+
+  _restoreShallowSnapshot(snap) {
+    this.pages = snap.pages.map((p) => ({ ...p }));
+    this._rebuildPageMap();
+    const nextAnns = {};
+    for (const [pid, list] of Object.entries(snap.annotationsByPage)) {
+      nextAnns[pid] = list ? list.slice() : [];
+    }
+    this.annotationsByPage = nextAnns;
+    this.formValues = { ...snap.formValues };
+    this.metadata = { ...snap.metadata };
+  }
+
+  pushSnapshot() {
+    this._pushCommand(this._shallowSnapshot());
+  }
+
+  // Multi-frame gesture transaction (for continuous erasing, dragging, resizing):
+  // captures only the page's initial array reference and commits 1 compact page-list command on finish.
+  beginPageTransaction(pageId) {
+    if (!this.getPage(pageId)) return false;
+    if (this._activeTx && this._activeTx.pageId === pageId) return true;
+    const beforeList = (this.annotationsByPage[pageId] || []).slice();
+    this._activeTx = { pageId, beforeList, touched: false };
+    return true;
+  }
+
+  commitPageTransaction(pageId) {
+    if (!this._activeTx || (pageId && this._activeTx.pageId !== pageId)) return false;
+    const tx = this._activeTx;
+    this._activeTx = null;
+    if (!tx.touched) return false;
+    const afterList = (this.annotationsByPage[tx.pageId] || []).slice();
+    this._pushCommand({
+      kind: 'page-anns',
+      pageId: tx.pageId,
+      before: tx.beforeList,
+      after: afterList,
+    });
+    this.isDirty = true;
+    this._emit('annotation', { scope: 'annotation', pageId: tx.pageId });
+    return true;
+  }
+
+  cancelPageTransaction() {
+    if (!this._activeTx) return;
+    const tx = this._activeTx;
+    this._activeTx = null;
+    if (tx.touched) {
+      this.annotationsByPage[tx.pageId] = tx.beforeList.slice();
+      this._emit('annotation', { scope: 'annotation', pageId: tx.pageId });
+    }
   }
 
   canUndo() {
@@ -73,30 +143,90 @@ export class AnnotationStore {
     return this.redoStack.length > 0;
   }
 
+  _applyCommand(cmd, isUndo) {
+    if (cmd.kind === 'ann-add') {
+      const list = this.annotationsByPage[cmd.pageId] || (this.annotationsByPage[cmd.pageId] = []);
+      if (isUndo) {
+        const idx = list.findIndex((a) => a.id === cmd.ann.id);
+        if (idx >= 0) list.splice(idx, 1);
+      } else {
+        const pos = Math.max(0, Math.min(list.length, cmd.index));
+        list.splice(pos, 0, cmd.ann);
+      }
+      return { scope: 'annotation', pageId: cmd.pageId };
+    }
+
+    if (cmd.kind === 'ann-delete') {
+      const list = this.annotationsByPage[cmd.pageId] || (this.annotationsByPage[cmd.pageId] = []);
+      if (isUndo) {
+        const pos = Math.max(0, Math.min(list.length, cmd.index));
+        list.splice(pos, 0, cmd.ann);
+      } else {
+        const idx = list.findIndex((a) => a.id === cmd.ann.id);
+        if (idx >= 0) list.splice(idx, 1);
+      }
+      return { scope: 'annotation', pageId: cmd.pageId };
+    }
+
+    if (cmd.kind === 'ann-update') {
+      const list = this.annotationsByPage[cmd.pageId];
+      if (list) {
+        const target = isUndo ? cmd.before : cmd.after;
+        const idx = list.findIndex((a) => a.id === target.id);
+        if (idx >= 0) list[idx] = target;
+      }
+      return { scope: 'annotation', pageId: cmd.pageId };
+    }
+
+    if (cmd.kind === 'page-anns') {
+      this.annotationsByPage[cmd.pageId] = (isUndo ? cmd.before : cmd.after).slice();
+      return { scope: 'annotation', pageId: cmd.pageId };
+    }
+
+    if (cmd.kind === 'meta') {
+      this.metadata = { ...(isUndo ? cmd.before : cmd.after) };
+      return { scope: 'metadata' };
+    }
+
+    if (cmd.kind === 'snapshot') {
+      // Legacy snapshot command (e.g. from external pushSnapshot + mutate)
+      const currentSnap = this._shallowSnapshot();
+      this._restoreShallowSnapshot(cmd);
+      return { scope: 'pages', reverseCmd: currentSnap };
+    }
+
+    return { scope: 'pages' };
+  }
+
   undo() {
+    if (this._activeTx) this.commitPageTransaction();
     if (!this.canUndo()) return false;
-    this.redoStack.push(this._snapshot());
-    this._restore(this.undoStack.pop());
+    const cmd = this.undoStack.pop();
+    const res = this._applyCommand(cmd, true);
+    this.redoStack.push(res.reverseCmd || cmd);
     this.isDirty = true;
-    this._emit('undo');
+    this._emit('undo', { scope: res.scope, pageId: res.pageId || null });
     return true;
   }
 
   redo() {
+    if (this._activeTx) this.commitPageTransaction();
     if (!this.canRedo()) return false;
-    this.undoStack.push(this._snapshot());
-    this._restore(this.redoStack.pop());
+    const cmd = this.redoStack.pop();
+    const res = this._applyCommand(cmd, false);
+    this.undoStack.push(res.reverseCmd || cmd);
     this.isDirty = true;
-    this._emit('redo');
+    this._emit('redo', { scope: res.scope, pageId: res.pageId || null });
     return true;
   }
 
   markSaved() {
     this.isDirty = false;
-    this._emit('saved');
+    this._emit('saved', { scope: 'saved' });
   }
 
   loadDocument(pages, metadata = {}) {
+    this._activeTx = null;
     this.pages = pages.map((p, idx) => ({
       id: p.id || makeId(`pg${idx + 1}`),
       sourceDocIndex: p.sourceDocIndex ?? 0,
@@ -106,6 +236,7 @@ export class AnnotationStore {
       widthPt: Number(p.widthPt) || 595.28,
       heightPt: Number(p.heightPt) || 841.89,
     }));
+    this._rebuildPageMap();
     this.annotationsByPage = {};
     this.formValues = {};
     this.metadata = {
@@ -117,7 +248,7 @@ export class AnnotationStore {
     this.undoStack = [];
     this.redoStack = [];
     this.isDirty = false;
-    this._emit('load');
+    this._emit('load', { scope: 'pages' });
   }
 
   restoreEditableAnnotations(pagesData) {
@@ -129,7 +260,7 @@ export class AnnotationStore {
       const page = this.pages[idx];
       if (!page || !Array.isArray(entry?.annotations) || !entry.annotations.length) continue;
       this.annotationsByPage[page.id] = entry.annotations.map((ann) => ({
-        ...deepClone(ann),
+        ...cloneAnnotationShallow(ann),
         id: ann.id || makeId('ann'),
       }));
       total += entry.annotations.length;
@@ -137,7 +268,7 @@ export class AnnotationStore {
     this.undoStack = [];
     this.redoStack = [];
     this.isDirty = false;
-    this._emit('restore');
+    this._emit('restore', { scope: 'restore' });
     return total;
   }
 
@@ -154,16 +285,18 @@ export class AnnotationStore {
         heightPt: Number(p.heightPt) || 841.89,
       });
     }
+    this._rebuildPageMap();
     this.isDirty = true;
-    this._emit('pages');
+    this._emit('pages', { scope: 'pages' });
   }
 
   getPage(pageId) {
-    return this.pages.find((p) => p.id === pageId) || null;
+    return this._pageMap.get(pageId)?.page || null;
   }
 
   getPageIndex(pageId) {
-    return this.pages.findIndex((p) => p.id === pageId);
+    const entry = this._pageMap.get(pageId);
+    return entry ? entry.index : -1;
   }
 
   getEffectiveDimensions(page) {
@@ -180,20 +313,21 @@ export class AnnotationStore {
 
   getAllAnnotations() {
     const out = [];
-    this.pages.forEach((page, pageIdx) => {
-      const list = this.annotationsByPage[page.id] || [];
-      for (const ann of list) {
-        out.push({ pageId: page.id, pageNumber: pageIdx + 1, annotation: ann });
+    for (let pageIdx = 0; pageIdx < this.pages.length; pageIdx++) {
+      const page = this.pages[pageIdx];
+      const list = this.annotationsByPage[page.id];
+      if (!list || !list.length) continue;
+      for (let i = 0; i < list.length; i++) {
+        out.push({ pageId: page.id, pageNumber: pageIdx + 1, annotation: list[i] });
       }
-    });
+    }
     return out;
   }
 
   addAnnotation(pageId, annotation, recordHistory = true) {
     if (!this.getPage(pageId)) return null;
-    if (recordHistory) this.pushSnapshot();
     const ann = {
-      ...deepClone(annotation),
+      ...cloneAnnotationShallow(annotation),
       id: annotation.id || makeId('ann'),
       createdAt: annotation.createdAt || Date.now(),
       done: Boolean(annotation.done),
@@ -201,9 +335,14 @@ export class AnnotationStore {
     if (!this.annotationsByPage[pageId]) {
       this.annotationsByPage[pageId] = [];
     }
-    this.annotationsByPage[pageId].push(ann);
+    const list = this.annotationsByPage[pageId];
+    const index = list.length;
+    list.push(ann);
+    if (recordHistory) {
+      this._pushCommand({ kind: 'ann-add', pageId, index, ann });
+    }
     this.isDirty = true;
-    this._emit('annotation');
+    this._emit('annotation', { scope: 'annotation', pageId, op: 'add', ann });
     return ann;
   }
 
@@ -212,11 +351,15 @@ export class AnnotationStore {
     if (!list) return null;
     const idx = list.findIndex((a) => a.id === annId);
     if (idx < 0) return null;
-    if (recordHistory) this.pushSnapshot();
-    list[idx] = { ...list[idx], ...deepClone(patch), id: annId };
+    const before = list[idx];
+    const after = { ...before, ...cloneAnnotationShallow(patch), id: annId };
+    list[idx] = after;
+    if (recordHistory) {
+      this._pushCommand({ kind: 'ann-update', pageId, before, after });
+    }
     this.isDirty = true;
-    this._emit('annotation');
-    return list[idx];
+    this._emit('annotation', { scope: 'annotation', pageId, op: 'update', ann: after });
+    return after;
   }
 
   deleteAnnotation(pageId, annId) {
@@ -224,19 +367,27 @@ export class AnnotationStore {
     if (!list) return false;
     const idx = list.findIndex((a) => a.id === annId);
     if (idx < 0) return false;
-    this.pushSnapshot();
-    list.splice(idx, 1);
+    const [removed] = list.splice(idx, 1);
+    this._pushCommand({ kind: 'ann-delete', pageId, index: idx, ann: removed });
     this.isDirty = true;
-    this._emit('annotation');
+    this._emit('annotation', { scope: 'annotation', pageId, op: 'delete', ann: removed });
     return true;
   }
 
-  replacePageAnnotations(pageId, nextAnnotations, recordHistory = true) {
+  replacePageAnnotations(pageId, nextAnnotations, recordHistory = true, silent = false) {
     if (!this.getPage(pageId)) return false;
-    if (recordHistory) this.pushSnapshot();
-    this.annotationsByPage[pageId] = deepClone(nextAnnotations);
+    const before = (this.annotationsByPage[pageId] || []).slice();
+    const after = Array.isArray(nextAnnotations) ? nextAnnotations.slice() : [];
+    if (recordHistory) {
+      this._pushCommand({ kind: 'page-anns', pageId, before, after });
+    } else if (this._activeTx && this._activeTx.pageId === pageId) {
+      this._activeTx.touched = true;
+    }
+    this.annotationsByPage[pageId] = after;
     this.isDirty = true;
-    this._emit('annotation');
+    if (!silent) {
+      this._emit('annotation', { scope: 'annotation', pageId, op: 'replace' });
+    }
     return true;
   }
 
@@ -246,21 +397,29 @@ export class AnnotationStore {
     if (!list || !idSet.size) return false;
     const remaining = list.filter((a) => !idSet.has(a.id));
     if (remaining.length === list.length) return false;
-    this.pushSnapshot();
+    this._pushCommand({ kind: 'page-anns', pageId, before: list.slice(), after: remaining.slice() });
     this.annotationsByPage[pageId] = remaining;
     this.isDirty = true;
-    this._emit('annotation');
+    this._emit('annotation', { scope: 'annotation', pageId, op: 'batch-delete' });
     return true;
   }
 
-  updateAnnotationsBatch(pageId, annIds, transformFn, recordHistory = true) {
+  updateAnnotationsBatch(pageId, annIds, transformFn, recordHistory = true, silent = false) {
     const idSet = new Set(annIds);
     const list = this.annotationsByPage[pageId];
     if (!list || !idSet.size) return false;
-    if (recordHistory) this.pushSnapshot();
-    this.annotationsByPage[pageId] = list.map((ann) => (idSet.has(ann.id) ? transformFn(ann) : ann));
+    const before = recordHistory ? list.slice() : null;
+    const after = list.map((ann) => (idSet.has(ann.id) ? transformFn(ann) : ann));
+    if (recordHistory) {
+      this._pushCommand({ kind: 'page-anns', pageId, before, after: after.slice() });
+    } else if (this._activeTx && this._activeTx.pageId === pageId) {
+      this._activeTx.touched = true;
+    }
+    this.annotationsByPage[pageId] = after;
     this.isDirty = true;
-    this._emit('annotation');
+    if (!silent) {
+      this._emit('annotation', { scope: 'annotation', pageId, op: 'batch-update' });
+    }
     return true;
   }
 
@@ -268,34 +427,38 @@ export class AnnotationStore {
     const idSet = new Set(annIds);
     const list = this.annotationsByPage[pageId];
     if (!list || !idSet.size) return [];
-    this.pushSnapshot();
+    const before = list.slice();
     const newIds = [];
     const additions = [];
     for (const ann of list) {
       if (!idSet.has(ann.id)) continue;
-      const cloned = translateFn ? translateFn(ann, dx, dy) : deepClone(ann);
+      const cloned = translateFn ? translateFn(ann, dx, dy) : cloneAnnotationShallow(ann);
       cloned.id = makeId('ann');
       cloned.createdAt = Date.now();
       newIds.push(cloned.id);
       additions.push(cloned);
     }
-    this.annotationsByPage[pageId] = [...list, ...additions];
+    const after = [...list, ...additions];
+    this._pushCommand({ kind: 'page-anns', pageId, before, after: after.slice() });
+    this.annotationsByPage[pageId] = after;
     this.isDirty = true;
-    this._emit('annotation');
+    this._emit('annotation', { scope: 'annotation', pageId, op: 'batch-duplicate' });
     return newIds;
   }
 
   setFormValue(fieldName, value) {
     this.formValues[fieldName] = value;
     this.isDirty = true;
-    this._emit('form');
+    this._emit('form', { scope: 'form' });
   }
 
   updateMetadata(patch) {
-    this.pushSnapshot();
-    this.metadata = { ...this.metadata, ...patch };
+    const before = { ...this.metadata };
+    const after = { ...this.metadata, ...patch };
+    this._pushCommand({ kind: 'meta', before, after });
+    this.metadata = after;
     this.isDirty = true;
-    this._emit('metadata');
+    this._emit('metadata', { scope: 'metadata' });
   }
 
   rotatePages(pageIds, deltaDeg) {
@@ -308,7 +471,7 @@ export class AnnotationStore {
       }
     }
     this.isDirty = true;
-    this._emit('pages');
+    this._emit('pages', { scope: 'pages' });
   }
 
   deletePages(pageIds) {
@@ -320,8 +483,9 @@ export class AnnotationStore {
     for (const id of idSet) {
       delete this.annotationsByPage[id];
     }
+    this._rebuildPageMap();
     this.isDirty = true;
-    this._emit('pages');
+    this._emit('pages', { scope: 'pages' });
     return true;
   }
 
@@ -334,18 +498,19 @@ export class AnnotationStore {
       next.push(page);
       if (idSet.has(page.id)) {
         const cloneId = makeId('pg');
-        next.push({ ...deepClone(page), id: cloneId });
+        next.push({ ...page, id: cloneId });
         if (this.annotationsByPage[page.id]) {
-          this.annotationsByPage[cloneId] = deepClone(this.annotationsByPage[page.id]).map((a) => ({
-            ...a,
+          this.annotationsByPage[cloneId] = this.annotationsByPage[page.id].map((a) => ({
+            ...cloneAnnotationShallow(a),
             id: makeId('ann'),
           }));
         }
       }
     }
     this.pages = next;
+    this._rebuildPageMap();
     this.isDirty = true;
-    this._emit('pages');
+    this._emit('pages', { scope: 'pages' });
   }
 
   insertBlankAfter(afterPageId, widthPt = 595.28, heightPt = 841.89) {
@@ -365,8 +530,9 @@ export class AnnotationStore {
     } else {
       this.pages.push(blank);
     }
+    this._rebuildPageMap();
     this.isDirty = true;
-    this._emit('pages');
+    this._emit('pages', { scope: 'pages' });
     return blank;
   }
 
@@ -383,22 +549,24 @@ export class AnnotationStore {
     this.pushSnapshot();
     const [moved] = this.pages.splice(fromIndex, 1);
     this.pages.splice(toIndex, 0, moved);
+    this._rebuildPageMap();
     this.isDirty = true;
-    this._emit('pages');
+    this._emit('pages', { scope: 'pages' });
     return true;
   }
 
   extractSubsetStore(pageIds) {
     const idSet = new Set(pageIds);
-    const sub = new AnnotationStore(1);
-    sub.pages = deepClone(this.pages.filter((p) => idSet.has(p.id)));
+    const sub = new AnnotationStore();
+    sub.pages = this.pages.filter((p) => idSet.has(p.id)).map((p) => ({ ...p }));
+    sub._rebuildPageMap();
     for (const p of sub.pages) {
       if (this.annotationsByPage[p.id]) {
-        sub.annotationsByPage[p.id] = deepClone(this.annotationsByPage[p.id]);
+        sub.annotationsByPage[p.id] = this.annotationsByPage[p.id].map(cloneAnnotationShallow);
       }
     }
-    sub.formValues = deepClone(this.formValues);
-    sub.metadata = deepClone(this.metadata);
+    sub.formValues = { ...this.formValues };
+    sub.metadata = { ...this.metadata };
     return sub;
   }
 }

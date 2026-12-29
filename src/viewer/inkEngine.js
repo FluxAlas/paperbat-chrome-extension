@@ -105,29 +105,72 @@ function isMacroCorner(pts, idx, minArmPt = 12.0, cosThreshold = 0.35) {
 }
 
 export function rdpSimplifyPts(pts, eps) {
-  if (pts.length <= 2 || eps <= 0) return pts.slice();
-  const keep = new Uint8Array(pts.length);
+  const n = pts.length;
+  if (n <= 2 || eps <= 0) return pts.slice();
+  const keep = new Uint8Array(n);
   keep[0] = 1;
-  keep[pts.length - 1] = 1;
+  keep[n - 1] = 1;
 
-  for (let i = 1; i < pts.length - 1; i++) {
-    if (isMacroCorner(pts, i, 14.0, 0.2)) {
-      keep[i] = 1;
+  // O(n) monotonic sliding-window macro-corner detection (zero nested loops)
+  const cumLen = new Float64Array(n);
+  for (let i = 1; i < n; i++) {
+    cumLen[i] = cumLen[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+  }
+  const minArm = 14.0;
+  const minArmCheck = minArm * 0.6;
+  let backIdx = 0;
+  let fwdIdx = 0;
+  for (let i = 1; i < n - 1; i++) {
+    const ci = cumLen[i];
+    while (backIdx < i && ci - cumLen[backIdx + 1] >= minArm) backIdx += 1;
+    if (fwdIdx < i) fwdIdx = i;
+    while (fwdIdx < n - 1 && cumLen[fwdIdx] - ci < minArm) fwdIdx += 1;
+    if (ci - cumLen[backIdx] >= minArmCheck && cumLen[fwdIdx] - ci >= minArmCheck) {
+      if (isSharpCorner(pts[backIdx], pts[i], pts[fwdIdx], 0.2)) {
+        keep[i] = 1;
+      }
     }
   }
 
+  const epsSq = eps * eps;
   function recurse(start, end) {
     if (end - start <= 1) return;
-    let maxDist = -1;
+    const a = pts[start];
+    const b = pts[end];
+    const ax = a.x;
+    const ay = a.y;
+    const dx = b.x - ax;
+    const dy = b.y - ay;
+    const lenSq = dx * dx + dy * dy;
+    let maxDistSq = -1;
     let maxIdx = -1;
-    for (let i = start + 1; i < end; i++) {
-      const d = perpDistToSegment(pts[i], pts[start], pts[end]);
-      if (d > maxDist) {
-        maxDist = d;
-        maxIdx = i;
+    if (lenSq < 1e-9) {
+      for (let i = start + 1; i < end; i++) {
+        const px = pts[i].x - ax;
+        const py = pts[i].y - ay;
+        const dSq = px * px + py * py;
+        if (dSq > maxDistSq) {
+          maxDistSq = dSq;
+          maxIdx = i;
+        }
+      }
+    } else {
+      const invLenSq = 1 / lenSq;
+      for (let i = start + 1; i < end; i++) {
+        const p = pts[i];
+        let t = ((p.x - ax) * dx + (p.y - ay) * dy) * invLenSq;
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+        const ex = p.x - (ax + t * dx);
+        const ey = p.y - (ay + t * dy);
+        const dSq = ex * ex + ey * ey;
+        if (dSq > maxDistSq) {
+          maxDistSq = dSq;
+          maxIdx = i;
+        }
       }
     }
-    if (maxDist > eps && maxIdx > start) {
+    if (maxDistSq > epsSq && maxIdx > start) {
       keep[maxIdx] = 1;
       recurse(start, maxIdx);
       recurse(maxIdx, end);
@@ -135,7 +178,7 @@ export function rdpSimplifyPts(pts, eps) {
   }
 
   let anchor = 0;
-  for (let i = 1; i < pts.length; i++) {
+  for (let i = 1; i < n; i++) {
     if (keep[i]) {
       recurse(anchor, i);
       anchor = i;
@@ -143,7 +186,7 @@ export function rdpSimplifyPts(pts, eps) {
   }
 
   const out = [];
-  for (let i = 0; i < pts.length; i++) {
+  for (let i = 0; i < n; i++) {
     if (keep[i]) out.push(pts[i]);
   }
   return out;
@@ -302,96 +345,152 @@ export class StrokeStabilizer {
 
     this.points = [];
     this.rawPointsPt = [];
-    this._startPt = null;
-    this._filtered = null;
-    this._prevRaw = null;
-    this._maxRawSpread = 0;
+    this._started = false;
+    this._startX = 0;
+    this._startY = 0;
+    this._fx = 0;
+    this._fy = 0;
+    this._prevRawX = 0;
+    this._prevRawY = 0;
+    this._lastRawX = 0;
+    this._lastRawY = 0;
+    this._lastEmitX = 0;
+    this._lastEmitY = 0;
+    this._maxRawSpreadSq = 0;
+    this._collectRaw = Boolean(this.enabled && this.preset.snapGeometry);
+    this._minStepSq = this.preset.minStepPt * this.preset.minStepPt;
   }
 
   start(normPt) {
-    const pt = { x: normPt.x, y: normPt.y };
-    this._startPt = toPt(pt, this.vw, this.vh);
-    this._filtered = { ...this._startPt };
-    this._prevRaw = { ...this._startPt };
-    this._maxRawSpread = 0;
-    this.points = [pt];
-    this.rawPointsPt = [{ ...this._startPt }];
+    const x = normPt.x;
+    const y = normPt.y;
+    const px = x * this.vw;
+    const py = y * this.vh;
+    this._started = true;
+    this._startX = px;
+    this._startY = py;
+    this._fx = px;
+    this._fy = py;
+    this._prevRawX = px;
+    this._prevRawY = py;
+    this._lastRawX = px;
+    this._lastRawY = py;
+    this._lastEmitX = px;
+    this._lastEmitY = py;
+    this._maxRawSpreadSq = 0;
+    this.points = [{ x, y }];
+    this.rawPointsPt = this._collectRaw ? [{ x: px, y: py }] : [];
     return this.points;
   }
 
   push(normPt) {
-    const rawPt = toPt(normPt, this.vw, this.vh);
-    if (!this._startPt) {
+    if (!this._started) {
       this.start(normPt);
       return true;
     }
-    const spread = distPt(this._startPt, rawPt);
-    if (spread > this._maxRawSpread) this._maxRawSpread = spread;
+    const vw = this.vw;
+    const vh = this.vh;
+    const rawX = normPt.x * vw;
+    const rawY = normPt.y * vh;
+    const sdx = rawX - this._startX;
+    const sdy = rawY - this._startY;
+    const spreadSq = sdx * sdx + sdy * sdy;
+    if (spreadSq > this._maxRawSpreadSq) this._maxRawSpreadSq = spreadSq;
 
-    if (distPt(this.rawPointsPt[this.rawPointsPt.length - 1], rawPt) >= 0.5) {
-      this.rawPointsPt.push({ ...rawPt });
+    if (this._collectRaw) {
+      const rdx = rawX - this._lastRawX;
+      const rdy = rawY - this._lastRawY;
+      if (rdx * rdx + rdy * rdy >= 0.25) {
+        this.rawPointsPt.push({ x: rawX, y: rawY });
+        this._lastRawX = rawX;
+        this._lastRawY = rawY;
+      }
     }
 
-    const lastEmit = toPt(this.points[this.points.length - 1], this.vw, this.vh);
-
     if (!this.enabled) {
-      if (distPt(lastEmit, rawPt) < 0.5) return false;
+      const edx = rawX - this._lastEmitX;
+      const edy = rawY - this._lastEmitY;
+      if (edx * edx + edy * edy < 0.25) return false;
       this.points.push({ x: normPt.x, y: normPt.y });
+      this._lastEmitX = rawX;
+      this._lastEmitY = rawY;
       return true;
     }
 
-    const stepLen = distPt(this._prevRaw, rawPt);
-    this._prevRaw = { ...rawPt };
+    const pdx = rawX - this._prevRawX;
+    const pdy = rawY - this._prevRawY;
+    const stepLen = Math.sqrt(pdx * pdx + pdy * pdy);
+    this._prevRawX = rawX;
+    this._prevRawY = rawY;
     const w = 1 - Math.exp(-stepLen / this.preset.lagPt);
-    this._filtered = {
-      x: this._filtered.x + w * (rawPt.x - this._filtered.x),
-      y: this._filtered.y + w * (rawPt.y - this._filtered.y),
-    };
-    const curLast = toPt(this.points[this.points.length - 1], this.vw, this.vh);
-    if (distPt(curLast, this._filtered) >= this.preset.minStepPt) {
-      this.points.push(toNorm(this._filtered, this.vw, this.vh));
+    this._fx += w * (rawX - this._fx);
+    this._fy += w * (rawY - this._fy);
+    const edx = this._fx - this._lastEmitX;
+    const edy = this._fy - this._lastEmitY;
+    if (edx * edx + edy * edy >= this._minStepSq) {
+      this.points.push({
+        x: Math.max(0, Math.min(1, this._fx / vw)),
+        y: Math.max(0, Math.min(1, this._fy / vh)),
+      });
+      this._lastEmitX = this._fx;
+      this._lastEmitY = this._fy;
       return true;
     }
     return false;
   }
 
   finish(endNormPt = null) {
-    if (!this._startPt) return { points: [], isDot: false, smoothed: this.enabled };
+    if (!this._started) return { points: [], isDot: false, smoothed: this.enabled };
 
+    const vw = this.vw;
+    const vh = this.vh;
     if (endNormPt) {
-      const endRaw = toPt(endNormPt, this.vw, this.vh);
-      const spread = distPt(this._startPt, endRaw);
-      if (spread > this._maxRawSpread) this._maxRawSpread = spread;
-      if (distPt(this.rawPointsPt[this.rawPointsPt.length - 1], endRaw) >= 0.4) {
-        this.rawPointsPt.push(endRaw);
+      const endX = endNormPt.x * vw;
+      const endY = endNormPt.y * vh;
+      const sdx = endX - this._startX;
+      const sdy = endY - this._startY;
+      const spreadSq = sdx * sdx + sdy * sdy;
+      if (spreadSq > this._maxRawSpreadSq) this._maxRawSpreadSq = spreadSq;
+      if (this._collectRaw) {
+        const rdx = endX - this._lastRawX;
+        const rdy = endY - this._lastRawY;
+        if (rdx * rdx + rdy * rdy >= 0.16) {
+          this.rawPointsPt.push({ x: endX, y: endY });
+          this._lastRawX = endX;
+          this._lastRawY = endY;
+        }
       }
     }
 
     const thresh = dotThresholdPt(this.strokeWidth);
-    if (this._maxRawSpread < thresh) {
-      const center = toNorm(this._startPt, this.vw, this.vh);
+    if (this._maxRawSpreadSq < thresh * thresh) {
+      const center = {
+        x: Math.max(0, Math.min(1, this._startX / vw)),
+        y: Math.max(0, Math.min(1, this._startY / vh)),
+      };
       return { points: [center], isDot: true, smoothed: this.enabled };
     }
 
     // In `very_high` mode, check geometric shape/line recognition on raw trajectory first
-    if (this.enabled && this.preset.snapGeometry) {
-      const snapped = snapGeometricShape(this.rawPointsPt, this.vw, this.vh);
+    if (this._collectRaw) {
+      const snapped = snapGeometricShape(this.rawPointsPt, vw, vh);
       if (snapped) {
         return { points: snapped.points, isDot: false, smoothed: snapped.smoothed, snappedShape: snapped.shapeKind };
       }
     }
 
     if (endNormPt) {
-      const last = toPt(this.points[this.points.length - 1], this.vw, this.vh);
-      const endPt = toPt(endNormPt, this.vw, this.vh);
-      if (distPt(last, endPt) >= 0.4) {
+      const endX = endNormPt.x * vw;
+      const endY = endNormPt.y * vh;
+      if (Math.hypot(endX - this._lastEmitX, endY - this._lastEmitY) >= 0.4) {
         if (this.enabled && this.preset.lagPt >= 4) {
-          const mid = {
-            x: (this._filtered.x + endPt.x) * 0.5,
-            y: (this._filtered.y + endPt.y) * 0.5,
-          };
-          if (distPt(last, mid) >= 0.6) {
-            this.points.push(toNorm(mid, this.vw, this.vh));
+          const midX = (this._fx + endX) * 0.5;
+          const midY = (this._fy + endY) * 0.5;
+          if (Math.hypot(midX - this._lastEmitX, midY - this._lastEmitY) >= 0.6) {
+            this.points.push({
+              x: Math.max(0, Math.min(1, midX / vw)),
+              y: Math.max(0, Math.min(1, midY / vh)),
+            });
           }
         }
         this.points.push({ x: endNormPt.x, y: endNormPt.y });
@@ -399,14 +498,14 @@ export class StrokeStabilizer {
     }
 
     if (this.enabled && this.points.length >= 3) {
-      const refined = refineStroke(this.points, this.vw, this.vh, this.strength);
-      if (isStrokeDot(refined, this.vw, this.vh, this.strokeWidth)) {
+      const refined = refineStroke(this.points, vw, vh, this.strength);
+      if (isStrokeDot(refined, vw, vh, this.strokeWidth)) {
         return { points: [dotCenter(refined)], isDot: true, smoothed: true };
       }
       return { points: refined, isDot: false, smoothed: true };
     }
 
-    if (isStrokeDot(this.points, this.vw, this.vh, this.strokeWidth)) {
+    if (isStrokeDot(this.points, vw, vh, this.strokeWidth)) {
       return { points: [dotCenter(this.points)], isDot: true, smoothed: this.enabled };
     }
     return { points: this.points.slice(), isDot: false, smoothed: this.enabled };
@@ -640,13 +739,13 @@ export function findAnnotationsInRect(annotations, rectNorm, vw = DEFAULT_PAGE_W
 }
 
 export function translateAnnotation(ann, dx, dy) {
-  const copy = JSON.parse(JSON.stringify(ann));
+  const copy = { ...ann };
   if (copy.type === 'draw' && Array.isArray(copy.points)) {
     copy.points = copy.points.map((p) => ({ x: clamp01(p.x + dx), y: clamp01(p.y + dy) }));
     return copy;
   }
   if (Array.isArray(copy.rects)) {
-    copy.rects = copy.rects.map((r) => ({ ...r, x: clamp01(r.x + dx), y: clamp01(r.y + dy) }));
+    copy.rects = copy.rects.map((r) => ({ x: clamp01(r.x + dx), y: clamp01(r.y + dy), w: r.w, h: r.h }));
   }
   if (typeof copy.x === 'number') copy.x = clamp01(copy.x + dx);
   if (typeof copy.y === 'number') copy.y = clamp01(copy.y + dy);
@@ -667,7 +766,7 @@ export function scaleAnnotationInGroup(ann, oldBox, newBox) {
   const mapX = (x) => clamp01(newBox.minX + (x - oldBox.minX) * sx);
   const mapY = (y) => clamp01(newBox.minY + (y - oldBox.minY) * sy);
 
-  const copy = JSON.parse(JSON.stringify(ann));
+  const copy = { ...ann };
   if (copy.type === 'draw' && Array.isArray(copy.points)) {
     copy.points = copy.points.map((p) => ({ x: mapX(p.x), y: mapY(p.y) }));
     return copy;
@@ -689,6 +788,311 @@ export function scaleAnnotationInGroup(ann, oldBox, newBox) {
   if (typeof copy.x2 === 'number') copy.x2 = mapX(copy.x2);
   if (typeof copy.y2 === 'number') copy.y2 = mapY(copy.y2);
   return copy;
+}
+
+// --- Cached BBox + 16x16 Spatial Grid + Direct Canvas2D Vector Renderer (O(1) Draw & Erase at 2,000+ Strokes) ---
+
+const _boundsCache = new WeakMap();
+
+export function getCachedBounds(ann, vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_H) {
+  if (!ann) return null;
+  const cached = _boundsCache.get(ann);
+  if (cached && cached.vw === vw && cached.vh === vh) return cached.box;
+  const box = getAnnotationBounds(ann, vw, vh);
+  if (box) _boundsCache.set(ann, { vw, vh, box });
+  return box;
+}
+
+export class PageSpatialGrid {
+  constructor(cols = 16, rows = 16) {
+    this.cols = cols;
+    this.rows = rows;
+    this.cells = new Array(cols * rows);
+    for (let i = 0; i < this.cells.length; i++) this.cells[i] = [];
+    this.annCells = new Map(); // ann.id -> Array<cellIdx>
+    this.annById = new Map(); // ann.id -> ann
+  }
+
+  clear() {
+    for (let i = 0; i < this.cells.length; i++) this.cells[i].length = 0;
+    this.annCells.clear();
+    this.annById.clear();
+  }
+
+  rebuild(annotations, vw, vh) {
+    this.clear();
+    for (let i = 0; i < annotations.length; i++) {
+      this.insert(annotations[i], vw, vh);
+    }
+  }
+
+  insert(ann, vw, vh) {
+    if (!ann || !ann.id) return;
+    if (this.annCells.has(ann.id)) this.remove(ann.id);
+    const b = getCachedBounds(ann, vw, vh);
+    if (!b) return;
+    const c0 = Math.max(0, Math.min(this.cols - 1, Math.floor(b.minX * this.cols)));
+    const c1 = Math.max(0, Math.min(this.cols - 1, Math.floor(b.maxX * this.cols)));
+    const r0 = Math.max(0, Math.min(this.rows - 1, Math.floor(b.minY * this.rows)));
+    const r1 = Math.max(0, Math.min(this.rows - 1, Math.floor(b.maxY * this.rows)));
+    const indices = [];
+    for (let r = r0; r <= r1; r++) {
+      const rowOff = r * this.cols;
+      for (let c = c0; c <= c1; c++) {
+        const idx = rowOff + c;
+        this.cells[idx].push(ann.id);
+        indices.push(idx);
+      }
+    }
+    this.annCells.set(ann.id, indices);
+    this.annById.set(ann.id, ann);
+  }
+
+  remove(annId) {
+    const indices = this.annCells.get(annId);
+    if (!indices) return;
+    for (let i = 0; i < indices.length; i++) {
+      const cell = this.cells[indices[i]];
+      const pos = cell.indexOf(annId);
+      if (pos >= 0) {
+        cell[pos] = cell[cell.length - 1];
+        cell.pop();
+      }
+    }
+    this.annCells.delete(annId);
+    this.annById.delete(annId);
+  }
+
+  queryRect(minX, minY, maxX, maxY) {
+    const c0 = Math.max(0, Math.min(this.cols - 1, Math.floor(minX * this.cols)));
+    const c1 = Math.max(0, Math.min(this.cols - 1, Math.floor(maxX * this.cols)));
+    const r0 = Math.max(0, Math.min(this.rows - 1, Math.floor(minY * this.rows)));
+    const r1 = Math.max(0, Math.min(this.rows - 1, Math.floor(maxY * this.rows)));
+    const seen = new Set();
+    for (let r = r0; r <= r1; r++) {
+      const rowOff = r * this.cols;
+      for (let c = c0; c <= c1; c++) {
+        const cell = this.cells[rowOff + c];
+        for (let k = 0; k < cell.length; k++) seen.add(cell[k]);
+      }
+    }
+    return seen;
+  }
+}
+
+export function isCanvasVectorAnnotation(ann) {
+  if (!ann) return false;
+  return (
+    ann.type === 'draw' ||
+    ann.type === 'shape' ||
+    ann.type === 'highlight' ||
+    ann.type === 'underline' ||
+    ann.type === 'strikeout'
+  );
+}
+
+export function isHighlighterLayerAnnotation(ann) {
+  if (!ann) return false;
+  return ann.type === 'highlight' || (ann.type === 'draw' && Boolean(ann.isHighlighter));
+}
+
+export function drawAnnotationToCanvas2D(ctx, ann, vw, vh, { selected = false, lowEnd = false } = {}) {
+  if (!ann) return;
+
+  if (ann.type === 'draw' && Array.isArray(ann.points) && ann.points.length >= 1) {
+    const sw = Math.max(0.4, Number(ann.strokeWidth) || 2.5);
+    const col = ann.color || '#1473e6';
+    const rawOp = typeof ann.opacity === 'number' ? ann.opacity : 1;
+    const op = ann.isHighlighter && lowEnd ? Math.min(0.42, rawOp) : rawOp;
+    const dot = Boolean(ann.isDot) || isStrokeDot(ann.points, vw, vh, sw);
+
+    ctx.save();
+    if (dot) {
+      const c = dotCenter(ann.points);
+      const cx = c.x * vw;
+      const cy = c.y * vh;
+      const r = Math.max(0.75, sw * 0.5);
+      ctx.globalAlpha = op;
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fill();
+      if (selected) {
+        ctx.globalAlpha = 0.9;
+        ctx.strokeStyle = '#1473e6';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+      }
+      ctx.restore();
+      return;
+    }
+
+    const pts = ann.points;
+    const tracePath = () => {
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x * vw, pts[0].y * vh);
+      if (!ann.smoothed || pts.length < 3) {
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(pts[i].x * vw, pts[i].y * vh);
+        }
+      } else {
+        for (let i = 1; i < pts.length - 1; i++) {
+          const cx = pts[i].x * vw;
+          const cy = pts[i].y * vh;
+          const mx = (cx + pts[i + 1].x * vw) * 0.5;
+          const my = (cy + pts[i + 1].y * vh) * 0.5;
+          ctx.quadraticCurveTo(cx, cy, mx, my);
+        }
+        const last = pts[pts.length - 1];
+        ctx.lineTo(last.x * vw, last.y * vh);
+      }
+    };
+
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    if (selected) {
+      ctx.globalAlpha = 0.35;
+      ctx.strokeStyle = '#1473e6';
+      ctx.lineWidth = sw + 4;
+      tracePath();
+      ctx.stroke();
+    }
+    ctx.globalAlpha = op;
+    ctx.strokeStyle = col;
+    ctx.lineWidth = sw;
+    tracePath();
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+
+  if (ann.type === 'highlight') {
+    const rects = Array.isArray(ann.rects) && ann.rects.length ? ann.rects : [{ x: ann.x, y: ann.y, w: ann.w, h: ann.h }];
+    ctx.save();
+    ctx.fillStyle = ann.color || '#f59e0b';
+    const rawOp = ann.opacity ?? 0.35;
+    ctx.globalAlpha = lowEnd ? Math.min(0.35, rawOp) : rawOp;
+    for (const r of rects) {
+      ctx.fillRect(r.x * vw, r.y * vh, r.w * vw, r.h * vh);
+    }
+    if (selected && rects[0]) {
+      ctx.globalAlpha = 0.85;
+      ctx.strokeStyle = '#1473e6';
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(rects[0].x * vw, rects[0].y * vh, rects[0].w * vw, rects[0].h * vh);
+    }
+    ctx.restore();
+    return;
+  }
+
+  if (ann.type === 'underline' || ann.type === 'strikeout') {
+    const rects = Array.isArray(ann.rects) && ann.rects.length ? ann.rects : [{ x: ann.x, y: ann.y, w: ann.w, h: ann.h }];
+    ctx.save();
+    ctx.strokeStyle = ann.color || '#e11d48';
+    ctx.lineWidth = ann.strokeWidth || 1.6;
+    ctx.lineCap = 'round';
+    for (const r of rects) {
+      const y = (ann.type === 'underline' ? r.y + r.h : r.y + r.h * 0.5) * vh;
+      ctx.beginPath();
+      ctx.moveTo(r.x * vw, y);
+      ctx.lineTo((r.x + r.w) * vw, y);
+      ctx.stroke();
+    }
+    ctx.restore();
+    return;
+  }
+
+  if (ann.type === 'shape') {
+    const sw = Math.max(1, Number(ann.strokeWidth) || 2);
+    ctx.save();
+    ctx.strokeStyle = ann.color || '#1473e6';
+    ctx.lineWidth = sw;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    if (ann.shape === 'rect') {
+      ctx.strokeRect(ann.x * vw, ann.y * vh, ann.w * vw, ann.h * vh);
+    } else if (ann.shape === 'ellipse') {
+      ctx.beginPath();
+      ctx.ellipse(
+        (ann.x + ann.w * 0.5) * vw,
+        (ann.y + ann.h * 0.5) * vh,
+        Math.max(0.5, ann.w * vw * 0.5),
+        Math.max(0.5, ann.h * vh * 0.5),
+        0,
+        0,
+        Math.PI * 2
+      );
+      ctx.stroke();
+    } else {
+      const x1 = (ann.x1 ?? ann.x) * vw;
+      const y1 = (ann.y1 ?? ann.y) * vh;
+      const x2 = (ann.x2 ?? (ann.x + ann.w)) * vw;
+      const y2 = (ann.y2 ?? (ann.y + ann.h)) * vh;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      if (ann.shape === 'arrow') {
+        const ang = Math.atan2(y2 - y1, x2 - x1);
+        const len = Math.max(8, sw * 4);
+        ctx.beginPath();
+        ctx.moveTo(x2 - len * Math.cos(ang - 0.52), y2 - len * Math.sin(ang - 0.52));
+        ctx.lineTo(x2, y2);
+        ctx.lineTo(x2 - len * Math.cos(ang + 0.52), y2 - len * Math.sin(ang + 0.52));
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+}
+
+export function hitTestVectorAnnotationAt(annotations, nx, ny, vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_H, candidateIds = null) {
+  const px = nx * vw;
+  const py = ny * vh;
+  const pt = { x: px, y: py };
+  // Search top-most first (reverse order)
+  for (let i = annotations.length - 1; i >= 0; i--) {
+    const ann = annotations[i];
+    if (!isCanvasVectorAnnotation(ann)) continue;
+    if (candidateIds && !candidateIds.has(ann.id)) continue;
+    const b = getCachedBounds(ann, vw, vh);
+    if (!b) continue;
+    const padX = 10 / vw;
+    const padY = 10 / vh;
+    if (nx < b.minX - padX || nx > b.maxX + padX || ny < b.minY - padY || ny > b.maxY + padY) continue;
+
+    if (ann.type === 'draw' && Array.isArray(ann.points) && ann.points.length >= 1) {
+      const sw = Math.max(0.4, Number(ann.strokeWidth) || 2.5);
+      const hitR = Math.max(7, sw * 0.5 + 5);
+      if (Boolean(ann.isDot) || isStrokeDot(ann.points, vw, vh, sw)) {
+        const c = dotCenter(ann.points);
+        if (Math.hypot(px - c.x * vw, py - c.y * vh) <= hitR) return ann;
+      } else {
+        for (let k = 1; k < ann.points.length; k++) {
+          const a = { x: ann.points[k - 1].x * vw, y: ann.points[k - 1].y * vh };
+          const bp = { x: ann.points[k].x * vw, y: ann.points[k].y * vh };
+          if (perpDistToSegment(pt, a, bp) <= hitR) return ann;
+        }
+      }
+    } else if (ann.type === 'shape') {
+      const sw = Math.max(1, Number(ann.strokeWidth) || 2);
+      const polys = shapeToPolylinesPt(ann, vw, vh, 6);
+      if (polylinesHitSegment(polys, pt, pt, Math.max(7, sw * 0.5 + 5))) return ann;
+    } else if (ann.type === 'underline' || ann.type === 'strikeout') {
+      const rects = Array.isArray(ann.rects) && ann.rects.length ? ann.rects : [{ x: ann.x, y: ann.y, w: ann.w, h: ann.h }];
+      for (const r of rects) {
+        const y = (ann.type === 'underline' ? r.y + r.h : r.y + r.h * 0.5) * vh;
+        if (perpDistToSegment(pt, { x: r.x * vw, y }, { x: (r.x + r.w) * vw, y }) <= 8) return ann;
+      }
+    } else if (ann.type === 'highlight') {
+      const rects = Array.isArray(ann.rects) && ann.rects.length ? ann.rects : [{ x: ann.x, y: ann.y, w: ann.w, h: ann.h }];
+      for (const r of rects) {
+        if (nx >= r.x && nx <= r.x + r.w && ny >= r.y && ny <= r.y + r.h) return ann;
+      }
+    }
+  }
+  return null;
 }
 
 // --- Distance & Circle-Segment Intersection Math for Two-Mode Eraser ---
@@ -748,11 +1152,26 @@ function subtractCircleFromPolyline(pts, center, r) {
     return [];
   }
 
+  const cx = center.x;
+  const cy = center.y;
+  const cMinX = cx - r;
+  const cMaxX = cx + r;
+  const cMinY = cy - r;
+  const cMaxY = cy + r;
+
   const pieces = [];
   let current = [];
 
   const pushPt = (p) => {
-    if (!current.length || distPt(current[current.length - 1], p) > 1e-4) {
+    const len = current.length;
+    if (!len) {
+      current.push(p);
+      return;
+    }
+    const prev = current[len - 1];
+    const dx = p.x - prev.x;
+    const dy = p.y - prev.y;
+    if (dx * dx + dy * dy > 1e-8) {
       current.push(p);
     }
   };
@@ -764,6 +1183,16 @@ function subtractCircleFromPolyline(pts, center, r) {
   for (let i = 1; i < pts.length; i++) {
     const a = pts[i - 1];
     const b = pts[i];
+    if (
+      (a.x > cMaxX && b.x > cMaxX) ||
+      (a.x < cMinX && b.x < cMinX) ||
+      (a.y > cMaxY && b.y > cMaxY) ||
+      (a.y < cMinY && b.y < cMinY)
+    ) {
+      pushPt(a);
+      pushPt(b);
+      continue;
+    }
     const hit = segmentInsideCircleInterval(a, b, center, r);
     if (!hit) {
       pushPt(a);
@@ -964,6 +1393,26 @@ function getDiscreteObjectRectPt(ann, vw, vh) {
   return null;
 }
 
+const _flatStrokeCache = new WeakMap();
+
+function getFlattenedStrokePts(ann, vw, vh, maxSegPt) {
+  if (!ann.smoothed || ann.points.length < 3) {
+    // Analytically exact line-circle intersection needs zero straight-segment subdivision
+    const out = new Array(ann.points.length);
+    for (let i = 0; i < ann.points.length; i++) {
+      out[i] = { x: ann.points[i].x * vw, y: ann.points[i].y * vh };
+    }
+    return out;
+  }
+  const cached = _flatStrokeCache.get(ann);
+  if (cached && cached.vw === vw && cached.vh === vh && cached.maxSegPt <= maxSegPt + 0.01) {
+    return cached.pts;
+  }
+  const pts = flattenStrokeToPts(ann.points, vw, vh, true, maxSegPt);
+  _flatStrokeCache.set(ann, { vw, vh, maxSegPt, pts });
+  return pts;
+}
+
 export function eraseStrokes(
   annotations,
   segStart,
@@ -971,10 +1420,18 @@ export function eraseStrokes(
   radiusPt = 16,
   mode = 'partial',
   vw = DEFAULT_PAGE_W,
-  vh = DEFAULT_PAGE_H
+  vh = DEFAULT_PAGE_H,
+  candidateIds = null
 ) {
   if (!Array.isArray(annotations) || annotations.length === 0) {
-    return { annotations: annotations || [], changed: false };
+    return {
+      annotations: annotations || [],
+      changed: false,
+      dirtyBoundsPt: null,
+      vectorDirty: false,
+      hlDirty: false,
+      domDirty: false,
+    };
   }
 
   const e0 = toPt(segStart, vw, vh);
@@ -983,10 +1440,10 @@ export function eraseStrokes(
   const eMaxX = Math.max(e0.x, e1.x);
   const eMinY = Math.min(e0.y, e1.y);
   const eMaxY = Math.max(e0.y, e1.y);
-  const rBase = Math.max(2, Number(radiusPt) || 16);
+  const rBase = Math.max(1, Number(radiusPt) || 16);
 
   const sweepDist = distPt(e0, e1);
-  const sweepSteps = Math.max(1, Math.ceil(sweepDist / Math.max(1.5, rBase * 0.35)));
+  const sweepSteps = Math.max(1, Math.ceil(sweepDist / Math.max(0.75, rBase * 0.35)));
   const sweepCenters = [];
   for (let s = 0; s <= sweepSteps; s++) {
     const t = sweepSteps === 0 ? 0 : s / sweepSteps;
@@ -994,23 +1451,53 @@ export function eraseStrokes(
   }
 
   let changed = false;
+  let vectorDirty = false;
+  let hlDirty = false;
+  let domDirty = false;
+  const addedIds = [];
+  let dMinX = Infinity;
+  let dMinY = Infinity;
+  let dMaxX = -Infinity;
+  let dMaxY = -Infinity;
+
+  const markDirtyBox = (minX, minY, maxX, maxY, pad = 2) => {
+    if (minX - pad < dMinX) dMinX = minX - pad;
+    if (minY - pad < dMinY) dMinY = minY - pad;
+    if (maxX + pad > dMaxX) dMaxX = maxX + pad;
+    if (maxY + pad > dMaxY) dMaxY = maxY + pad;
+  };
+  const markAnnLayer = (ann, pad = 3) => {
+    if (isHighlighterLayerAnnotation(ann)) hlDirty = true;
+    else if (isCanvasVectorAnnotation(ann)) vectorDirty = true;
+    else domDirty = true;
+    const b = getCachedBounds(ann, vw, vh);
+    if (b) markDirtyBox(b.minX * vw, b.minY * vh, b.maxX * vw, b.maxY * vh, pad);
+  };
+
   const next = [];
 
-  for (const ann of annotations) {
+  for (let idx = 0; idx < annotations.length; idx++) {
+    const ann = annotations[idx];
+    if (candidateIds && !candidateIds.has(ann.id)) {
+      next.push(ann);
+      continue;
+    }
+
     // 1) Freehand Pen & Vector Highlighter strokes
     if (ann.type === 'draw' && Array.isArray(ann.points) && ann.points.length > 0) {
       const sw = Number(ann.strokeWidth) || 2.5;
       const hitR = rBase + sw * 0.45;
-      const bbox = computeStrokeBBox(ann.points, vw, vh);
-
-      if (
-        bbox.maxX + hitR < eMinX ||
-        bbox.minX - hitR > eMaxX ||
-        bbox.maxY + hitR < eMinY ||
-        bbox.minY - hitR > eMaxY
-      ) {
-        next.push(ann);
-        continue;
+      const cb = getCachedBounds(ann, vw, vh);
+      if (cb) {
+        if (
+          cb.maxX * vw + hitR < eMinX ||
+          cb.minX * vw - hitR > eMaxX ||
+          cb.maxY * vh + hitR < eMinY ||
+          cb.minY * vh - hitR > eMaxY
+        ) {
+          next.push(ann);
+          continue;
+        }
       }
 
       const dot = Boolean(ann.isDot) || isStrokeDot(ann.points, vw, vh, sw);
@@ -1018,6 +1505,7 @@ export function eraseStrokes(
         const c = toPt(dotCenter(ann.points), vw, vh);
         if (perpDistToSegment(c, e0, e1) <= hitR) {
           changed = true;
+          markAnnLayer(ann, sw + 4);
           continue;
         }
         next.push(ann);
@@ -1025,16 +1513,17 @@ export function eraseStrokes(
       }
 
       if (mode === 'stroke') {
-        const pts = flattenStrokeToPts(ann.points, vw, vh, Boolean(ann.smoothed), Math.max(2.5, rBase * 0.5));
+        const pts = getFlattenedStrokePts(ann, vw, vh, Math.max(2.5, rBase * 0.5));
         if (polylinesHitSegment([pts], e0, e1, hitR)) {
           changed = true;
+          markAnnLayer(ann, sw + 4);
           continue;
         }
         next.push(ann);
         continue;
       }
 
-      const dense = flattenStrokeToPts(ann.points, vw, vh, Boolean(ann.smoothed), Math.max(1.5, rBase * 0.25));
+      const dense = getFlattenedStrokePts(ann, vw, vh, Math.max(1.5, rBase * 0.25));
       if (!polylinesHitSegment([dense], e0, e1, hitR)) {
         next.push(ann);
         continue;
@@ -1042,6 +1531,8 @@ export function eraseStrokes(
 
       const pieces = subtractSweepFromPolylines([dense], sweepCenters, hitR);
       changed = true;
+      markAnnLayer(ann, sw + 4);
+      markDirtyBox(eMinX, eMinY, eMaxX, eMaxY, hitR + sw + 4);
       const minDustLen = Math.max(0.4, sw * 0.2);
       let subIdx = 0;
       for (const poly of pieces) {
@@ -1050,9 +1541,11 @@ export function eraseStrokes(
         const compact = rdpSimplifyPts(poly, 0.25);
         const normPts = compact.map((p) => toNorm(p, vw, vh));
         const pieceIsDot = isStrokeDot(normPts, vw, vh, sw);
+        const pieceId = subIdx === 0 ? ann.id : makeSubId(ann.id, subIdx);
+        if (subIdx > 0) addedIds.push(pieceId);
         next.push({
           ...ann,
-          id: subIdx === 0 ? ann.id : makeSubId(ann.id, subIdx),
+          id: pieceId,
           points: pieceIsDot ? [dotCenter(normPts)] : normPts,
           isDot: pieceIsDot,
           smoothed: false,
@@ -1062,16 +1555,30 @@ export function eraseStrokes(
       continue;
     }
 
-    // 2) Geometric Shapes (rect, ellipse/circle, line, arrow)
+    // 2) Geometric Shapes (rect, ellipse/circle, line, arrow) — fast O(1) AABB reject before tessellation
     if (ann.type === 'shape') {
       const sw = Math.max(1, Number(ann.strokeWidth) || 2);
       const hitR = rBase + sw * 0.5;
+      const shapePad = hitR + (ann.shape === 'arrow' ? Math.max(8, sw * 4) : 2);
+      const cb = getCachedBounds(ann, vw, vh);
+      if (cb) {
+        if (
+          cb.maxX * vw + shapePad < eMinX ||
+          cb.minX * vw - shapePad > eMaxX ||
+          cb.maxY * vh + shapePad < eMinY ||
+          cb.minY * vh - shapePad > eMaxY
+        ) {
+          next.push(ann);
+          continue;
+        }
+      }
       const polylines = shapeToPolylinesPt(ann, vw, vh, Math.max(1.5, rBase * 0.25));
       if (!polylinesHitSegment(polylines, e0, e1, hitR)) {
         next.push(ann);
         continue;
       }
       changed = true;
+      markAnnLayer(ann, shapePad + 4);
       if (mode === 'stroke') {
         continue;
       }
@@ -1092,8 +1599,10 @@ export function eraseStrokes(
         const compact = rdpSimplifyPts(poly, 0.25);
         const normPts = compact.map((p) => toNorm(p, vw, vh));
         const pieceIsDot = isStrokeDot(normPts, vw, vh, sw);
+        const pieceId = subIdx === 0 ? ann.id : makeSubId(ann.id, subIdx);
+        if (subIdx > 0) addedIds.push(pieceId);
         next.push({
-          id: subIdx === 0 ? ann.id : makeSubId(ann.id, subIdx),
+          id: pieceId,
           type: 'draw',
           color: ann.color || '#1473e6',
           opacity: typeof ann.opacity === 'number' ? ann.opacity : 1,
@@ -1109,6 +1618,13 @@ export function eraseStrokes(
 
     // 3) Underline & Strikeout markups
     if (ann.type === 'underline' || ann.type === 'strikeout') {
+      const sw = Number(ann.strokeWidth) || 1.6;
+      const hitR = rBase + sw * 0.5;
+      const cb = getCachedBounds(ann, vw, vh);
+      if (cb && (cb.maxX * vw + hitR < eMinX || cb.minX * vw - hitR > eMaxX || cb.maxY * vh + hitR < eMinY || cb.minY * vh - hitR > eMaxY)) {
+        next.push(ann);
+        continue;
+      }
       const rects = Array.isArray(ann.rects) && ann.rects.length
         ? ann.rects
         : (typeof ann.x === 'number' ? [{ x: ann.x, y: ann.y, w: ann.w || 0, h: ann.h || 0 }] : []);
@@ -1116,8 +1632,6 @@ export function eraseStrokes(
         next.push(ann);
         continue;
       }
-      const sw = Number(ann.strokeWidth) || 1.6;
-      const hitR = rBase + sw * 0.5;
       let anyHit = false;
       const lineSpecs = rects.map((r) => {
         const yPt = (ann.type === 'underline' ? r.y + r.h : r.y + r.h * 0.5) * vh;
@@ -1132,6 +1646,7 @@ export function eraseStrokes(
         continue;
       }
       changed = true;
+      markAnnLayer(ann, sw + 4);
       if (mode === 'stroke') {
         continue;
       }
@@ -1164,6 +1679,11 @@ export function eraseStrokes(
 
     // 4) Legacy / Text-selection rectangular Highlights
     if (ann.type === 'highlight') {
+      const cb = getCachedBounds(ann, vw, vh);
+      if (cb && (cb.maxX * vw + rBase < eMinX || cb.minX * vw - rBase > eMaxX || cb.maxY * vh + rBase < eMinY || cb.minY * vh - rBase > eMaxY)) {
+        next.push(ann);
+        continue;
+      }
       const rects = Array.isArray(ann.rects) && ann.rects.length
         ? ann.rects
         : (typeof ann.x === 'number' ? [{ x: ann.x, y: ann.y, w: ann.w || 0, h: ann.h || 0 }] : []);
@@ -1186,6 +1706,7 @@ export function eraseStrokes(
         continue;
       }
       changed = true;
+      markAnnLayer(ann, 4);
       if (mode === 'stroke') {
         continue;
       }
@@ -1224,6 +1745,7 @@ export function eraseStrokes(
       const center = { x: ann.x * vw, y: ann.y * vh };
       if (perpDistToSegment(center, e0, e1) <= rBase + 14) {
         changed = true;
+        domDirty = true;
         continue;
       }
       next.push(ann);
@@ -1234,11 +1756,20 @@ export function eraseStrokes(
     const objBox = getDiscreteObjectRectPt(ann, vw, vh);
     if (objBox && segmentHitsFilledRectPt(e0, e1, objBox.minX, objBox.minY, objBox.maxX, objBox.maxY, rBase)) {
       changed = true;
+      domDirty = true;
       continue;
     }
 
     next.push(ann);
   }
 
-  return { annotations: next, changed };
+  return {
+    annotations: next,
+    changed,
+    addedIds,
+    dirtyBoundsPt: dMinX < dMaxX && dMinY < dMaxY ? { minX: dMinX, minY: dMinY, maxX: dMaxX, maxY: dMaxY } : null,
+    vectorDirty,
+    hlDirty,
+    domDirty,
+  };
 }

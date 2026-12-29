@@ -6,6 +6,7 @@ const DEFAULT_SETTINGS = {
   theme: 'dark',
   lang: 'en',
   paperInvert: false,
+  lowEndMode: false,
 };
 
 const bypassedUrls = new Map();

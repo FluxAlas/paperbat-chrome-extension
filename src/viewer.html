@@ -42,6 +42,7 @@
 
       <div class="topbar-group">
         <span class="host-pill ok" id="standalone-pill">100% Standalone</span>
+        <button type="button" class="top-btn perf-toggle" id="btn-low-end" aria-pressed="false" title="Low-End Mode (Pre-2012 PCs)">⚡ <span id="lbl-low-end">Lite</span></button>
         <button type="button" class="icon-btn" id="btn-find" title="Ctrl+F">🔍</button>
         <button type="button" class="icon-btn" id="btn-invert" title="Night PDF">◐</button>
         <button type="button" class="icon-btn" id="btn-theme" title="Theme">☀</button>
@@ -228,11 +229,21 @@
         </div>
         <span class="divider"></span>
         <span class="subbar-label" id="lbl-eraser-size">Size:</span>
+        <input type="range" id="eraser-size-slider" class="subbar-range" min="1" max="60" step="0.5" value="16" aria-label="Eraser size" />
+        <span class="range-val" id="eraser-size-val">16.0pt</span>
         <select id="eraser-size" class="subbar-select" aria-label="Eraser radius">
-          <option value="8">8pt</option>
+          <option value="1">1.0pt</option>
+          <option value="2">2.0pt</option>
+          <option value="3">3.0pt</option>
+          <option value="4">4.0pt</option>
+          <option value="6">6.0pt</option>
+          <option value="8">8.0pt</option>
+          <option value="12">12pt</option>
           <option value="16" selected>16pt</option>
-          <option value="28">28pt</option>
+          <option value="24">24pt</option>
+          <option value="32">32pt</option>
           <option value="44">44pt</option>
+          <option value="60">60pt</option>
         </select>
         <span class="divider"></span>
         <button type="button" class="top-btn" id="btn-quick-draw">✎ <span data-i18n="tools.draw">Draw</span></button>

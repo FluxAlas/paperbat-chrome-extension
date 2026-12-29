@@ -1,10 +1,13 @@
-// Interactive SVG + DOM annotation overlay wired to AnnotationStore.
-// Features:
-// - WYSIWYG PDF-point SVG rendering (1:1 with saved PDF)
-// - Coalesced 120-240Hz stylus capture, single-tap vector dots, 5-level stabilizer (default very_low)
-// - Xournal++-style Select Region tool: drag-box multi-selection, group drag/move, resize, recolor, duplicate, delete & arrow nudge
-// - Live true-shape SVG previews while drawing circle/ellipse (Shift = perfect circle), rect, line, arrow, highlight & redact
-// - Dual-mode geometric vector eraser (partial area splitting & whole-stroke Edge-style) + hardware stylus eraser tail
+// High-performance Dual-Canvas + Spatial-Grid + DOM annotation overlay wired to AnnotationStore.
+// Architecture:
+// - Committed vector layers: `inkCanvas` (pen, shapes, underline, strikeout) + lazy `hlCanvas` (highlighters)
+//   rendered strictly in PDF-point space (1:1 WYSIWYG with pure-vector PDF export) and virtualized with PDF pages.
+// - Single shared ephemeral `activeCanvas` for O(1) rAF-batched incremental live stylus drawing (zero O(K^2) SVG churn,
+//   zero highlighter segment-joint double-darkening via opaque strokes + CSS canvas opacity).
+// - Per-page 16x16 `PageSpatialGrid` for O(1) click hit-testing and clipped dirty-rect partial/whole-stroke erasing.
+// - Zero-latency Hardware OS SVG Eraser Cursor (<= 122px CSS diameter, 0.00ms pointer latency) with GPU translate3d fallback.
+// - Xournal++-style Select Region tool: drag-box multi-selection, group drag/move, resize, recolor, duplicate, delete & nudge.
+// - Live true-shape SVG previews while drawing circle/ellipse (Shift = perfect circle), rect, line, arrow & redact.
 
 import {
   DEFAULT_PAGE_W,
@@ -12,15 +15,22 @@ import {
   isStrokeDot,
   dotCenter,
   StrokeStabilizer,
-  buildSvgPathD,
   eraseStrokes,
   computeGroupBounds,
   findAnnotationsInRect,
   translateAnnotation,
   scaleAnnotationInGroup,
+  getCachedBounds,
+  PageSpatialGrid,
+  isCanvasVectorAnnotation,
+  isHighlighterLayerAnnotation,
+  drawAnnotationToCanvas2D,
+  hitTestVectorAnnotationAt,
 } from './inkEngine.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const CSS_PT_TO_PX = 96 / 72;
+const HW_ERASER_MAX_PX = 122; // Stays safely under Chrome/Blink's 128px hardware cursor cap
 
 function svgEl(tag, attrs = {}) {
   const el = document.createElementNS(SVG_NS, tag);
@@ -28,6 +38,30 @@ function svgEl(tag, attrs = {}) {
     el.setAttribute(k, String(v));
   }
   return el;
+}
+
+function buildEraserCursorDataUrl(diamPx, mode) {
+  const pad = 4;
+  const size = Math.min(126, Math.max(12, Math.round(diamPx) + pad * 2));
+  const half = size / 2;
+  const r = Math.max(2.5, Math.min(half - 2, diamPx / 2));
+  const stroke = mode === 'stroke' ? '#f59e0b' : '#e11d48';
+  const fill = mode === 'stroke' ? 'rgba(245,158,11,0.14)' : 'rgba(225,29,72,0.12)';
+  const dash = mode === 'stroke' ? ' stroke-dasharray="4 3"' : '';
+  const centerDot = diamPx <= 20
+    ? `<circle cx="${half}" cy="${half}" r="1.2" fill="${stroke}"/>`
+    : '';
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">` +
+    `<circle cx="${half}" cy="${half}" r="${r.toFixed(1)}" fill="none" stroke="#ffffff" stroke-opacity="0.88" stroke-width="3.2"/>` +
+    `<circle cx="${half}" cy="${half}" r="${r.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="1.8"${dash}/>` +
+    centerDot +
+    `</svg>`;
+  const hot = Math.round(half);
+  return {
+    url: `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${hot} ${hot}, crosshair`,
+    size,
+  };
 }
 
 export class EditorOverlayManager {
@@ -50,20 +84,30 @@ export class EditorOverlayManager {
     this.stabilizerStrength = 'very_low';
     this.eraserMode = 'partial';
     this.eraserRadius = 16;
+    this.scale = 1.0;
+    this.lowEndMode = false;
 
     this.pendingStamp = { text: 'APPROVED', color: '#16a34a' };
     this.pendingImage = null;
 
     // Multi-object selection (Xournal++ style): { pageId, ids: Set<string> } | null
     this.selection = null;
-    this.overlays = new Map();
+    this.overlays = new Map(); // pageId -> overlayEl (backwards-compatible)
+    this.pages = new Map(); // pageId -> PageOverlayState
+    this._activeCanvas = null;
+    this._activeCtx = null;
+
     this._handPan = null;
     this._selectionPopup = null;
     this._eraserCursor = null;
+    this._useHwEraserCursor = true;
+    this._eraserHalfPx = 21;
+    this._lastEraserCursorKey = '';
 
     this._initHandPan();
     this._initSelectionPopup();
     this._initEraserCursor();
+    this._refreshEraserCursorCss();
   }
 
   _getPageDims(pageId) {
@@ -71,6 +115,54 @@ export class EditorOverlayManager {
     if (!page) return { vw: DEFAULT_PAGE_W, vh: DEFAULT_PAGE_H };
     const { widthPt, heightPt } = this.store.getEffectiveDimensions(page);
     return { vw: widthPt || DEFAULT_PAGE_W, vh: heightPt || DEFAULT_PAGE_H };
+  }
+
+  _computeCanvasBacking(vw, vh) {
+    const cssW = Math.max(1, Math.round(vw * CSS_PT_TO_PX * this.scale));
+    const cssH = Math.max(1, Math.round(vh * CSS_PT_TO_PX * this.scale));
+    const maxDpr = this.lowEndMode ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+    const maxSide = this.lowEndMode ? 1600 : 4096;
+    const maxPixels = this.lowEndMode ? 4_000_000 : 12_000_000;
+    const dimScale = Math.min(maxSide / cssW, maxSide / cssH);
+    const areaScale = Math.sqrt(maxPixels / Math.max(1, cssW * cssH));
+    const dpr = Math.max(0.25, Math.min(maxDpr, dimScale, areaScale));
+    const pxW = Math.max(1, Math.floor(cssW * dpr));
+    const pxH = Math.max(1, Math.floor(cssH * dpr));
+    return { cssW, cssH, pxW, pxH, dpr };
+  }
+
+  setScale(scale) {
+    const next = Math.max(0.25, Math.min(5.0, Number(scale) || 1.0));
+    if (Math.abs(next - this.scale) < 0.001) return;
+    this.scale = next;
+    this._refreshEraserCursorCss();
+  }
+
+  onZoomCommit(scale = this.scale) {
+    this.scale = Math.max(0.25, Math.min(5.0, Number(scale) || 1.0));
+    this._refreshEraserCursorCss();
+    for (const [pageId, st] of this.pages) {
+      st.renderedScale = null;
+      if (st.active) {
+        this._repaintVectorCanvases(pageId, st);
+      } else {
+        this._releasePageCanvases(st);
+      }
+    }
+  }
+
+  setLowEndMode(enabled) {
+    const next = Boolean(enabled);
+    if (next === this.lowEndMode) return;
+    this.lowEndMode = next;
+    for (const [pageId, st] of this.pages) {
+      st.renderedScale = null;
+      if (st.active) {
+        this._repaintVectorCanvases(pageId, st);
+      } else {
+        this._releasePageCanvases(st);
+      }
+    }
   }
 
   setTool(tool) {
@@ -81,9 +173,12 @@ export class EditorOverlayManager {
     }
     if (tool !== 'eraser') {
       this._hideEraserCursor();
+    } else {
+      this._refreshEraserCursorCss();
     }
     for (const overlay of this.overlays.values()) {
       overlay.dataset.tool = tool;
+      delete overlay.dataset.hwEraser;
     }
   }
 
@@ -127,10 +222,12 @@ export class EditorOverlayManager {
     if (this._eraserCursor) {
       this._eraserCursor.dataset.mode = this.eraserMode;
     }
+    this._refreshEraserCursorCss();
   }
 
   setEraserRadius(radiusPt) {
-    this.eraserRadius = Math.max(4, Math.min(80, Number(radiusPt) || 16));
+    this.eraserRadius = Math.max(1, Math.min(60, Number(radiusPt) || 16));
+    this._refreshEraserCursorCss();
   }
 
   setPendingImage(dataUrl, aspectRatio = 0.35, isSignature = false) {
@@ -207,209 +304,337 @@ export class EditorOverlayManager {
   }
 
   registerSlot(pageId, overlayEl) {
-    this.overlays.set(pageId, overlayEl);
+    const domLayer = document.createElement('div');
+    domLayer.className = 'annot-dom-layer';
+    overlayEl.textContent = '';
     overlayEl.dataset.tool = this.tool;
-    this._bindOverlayEvents(pageId, overlayEl);
-    this.renderPage(pageId);
+    overlayEl.appendChild(domLayer);
+
+    const state = {
+      overlay: overlayEl,
+      domLayer,
+      inkCanvas: null,
+      inkCtx: null,
+      hlCanvas: null,
+      hlCtx: null,
+      grid: new PageSpatialGrid(16, 16),
+      gridDirty: true,
+      renderedScale: null,
+      renderedDpr: null,
+      active: false,
+    };
+
+    this.overlays.set(pageId, overlayEl);
+    this.pages.set(pageId, state);
+    this._bindOverlayEvents(pageId, overlayEl, state);
+
+    const anns = this.store.getAnnotations(pageId);
+    if (anns.length > 0) {
+      this._renderDomLayer(pageId, state, anns);
+    }
   }
 
   clearSlots() {
+    for (const st of this.pages.values()) {
+      this._releasePageCanvases(st);
+    }
     this.overlays.clear();
+    this.pages.clear();
+  }
+
+  ensurePageRendered(pageId) {
+    const st = this.pages.get(pageId);
+    if (!st) return;
+    st.active = true;
+    const anns = this.store.getAnnotations(pageId);
+    if (!anns.length) return;
+    const { vw, vh } = this._getPageDims(pageId);
+    const { dpr } = this._computeCanvasBacking(vw, vh);
+    if (st.renderedScale !== this.scale || st.renderedDpr !== dpr) {
+      this._repaintVectorCanvases(pageId, st, anns);
+    }
+  }
+
+  evictPageCanvas(pageId) {
+    const st = this.pages.get(pageId);
+    if (!st) return;
+    st.active = false;
+    this._releasePageCanvases(st);
+  }
+
+  _releasePageCanvases(st) {
+    if (st.inkCanvas) {
+      st.inkCanvas.width = 0;
+      st.inkCanvas.height = 0;
+      st.inkCanvas.remove();
+      st.inkCanvas = null;
+      st.inkCtx = null;
+    }
+    if (st.hlCanvas) {
+      st.hlCanvas.width = 0;
+      st.hlCanvas.height = 0;
+      st.hlCanvas.remove();
+      st.hlCanvas = null;
+      st.hlCtx = null;
+    }
+    st.renderedScale = null;
+    st.renderedDpr = null;
+  }
+
+  _ensureGrid(pageId, st, anns = null) {
+    if (!st.gridDirty) return st.grid;
+    const list = anns || this.store.getAnnotations(pageId);
+    const { vw, vh } = this._getPageDims(pageId);
+    st.grid.rebuild(list, vw, vh);
+    st.gridDirty = false;
+    return st.grid;
+  }
+
+  _ensureLayerCanvas(st, kind, vw, vh) {
+    const { pxW, pxH, dpr } = this._computeCanvasBacking(vw, vh);
+    const isHl = kind === 'hl';
+    let canvas = isHl ? st.hlCanvas : st.inkCanvas;
+    let ctx = isHl ? st.hlCtx : st.inkCtx;
+    let resized = false;
+
+    if (!canvas) {
+      canvas = document.createElement('canvas');
+      canvas.className = isHl ? 'annot-canvas annot-hl-canvas' : 'annot-canvas annot-ink-canvas';
+      canvas.dir = 'ltr';
+      canvas.width = pxW;
+      canvas.height = pxH;
+      ctx = canvas.getContext('2d', { alpha: true });
+      if (isHl) {
+        st.hlCanvas = canvas;
+        st.hlCtx = ctx;
+        st.overlay.prepend(canvas);
+      } else {
+        st.inkCanvas = canvas;
+        st.inkCtx = ctx;
+        if (st.hlCanvas && st.hlCanvas.parentNode === st.overlay) {
+          st.hlCanvas.after(canvas);
+        } else {
+          st.overlay.prepend(canvas);
+        }
+      }
+      resized = true;
+    } else if (canvas.width !== pxW || canvas.height !== pxH) {
+      canvas.width = pxW;
+      canvas.height = pxH;
+      resized = true;
+    }
+
+    st.renderedScale = this.scale;
+    st.renderedDpr = dpr;
+    return { canvas, ctx, pxW, pxH, resized };
   }
 
   renderAll() {
-    for (const pageId of this.overlays.keys()) {
-      this.renderPage(pageId);
+    for (const [pageId, st] of this.pages) {
+      if (st.active) {
+        this.renderPage(pageId);
+      } else {
+        st.gridDirty = true;
+        st.renderedScale = null;
+        this._releasePageCanvases(st);
+        const anns = this.store.getAnnotations(pageId);
+        if (anns.length > 0) this._renderDomLayer(pageId, st, anns);
+      }
     }
   }
 
   renderPage(pageId) {
-    const overlay = this.overlays.get(pageId);
-    if (!overlay) return;
-    overlay.textContent = '';
-
+    const st = this.pages.get(pageId);
+    if (!st) return;
+    st.gridDirty = true;
+    st.renderedScale = null;
     const anns = this.store.getAnnotations(pageId);
-    if (!anns.length) return;
+    if (st.active) {
+      this._repaintVectorCanvases(pageId, st, anns);
+    } else {
+      this._releasePageCanvases(st);
+    }
+    this._renderDomLayer(pageId, st, anns);
+  }
 
+  _repaintVectorCanvases(pageId, st, anns = null) {
+    const list = anns || this.store.getAnnotations(pageId);
     const { vw, vh } = this._getPageDims(pageId);
-    const svg = svgEl('svg', {
-      class: 'annot-svg',
-      viewBox: `0 0 ${vw} ${vh}`,
-      preserveAspectRatio: 'none',
+
+    let hasInk = false;
+    let hasHl = false;
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (!isCanvasVectorAnnotation(a)) continue;
+      if (isHighlighterLayerAnnotation(a)) hasHl = true;
+      else hasInk = true;
+      if (hasInk && hasHl) break;
+    }
+
+    if (!hasInk && st.inkCanvas) {
+      st.inkCanvas.width = 0;
+      st.inkCanvas.height = 0;
+      st.inkCanvas.remove();
+      st.inkCanvas = null;
+      st.inkCtx = null;
+    }
+    if (!hasHl && st.hlCanvas) {
+      st.hlCanvas.width = 0;
+      st.hlCanvas.height = 0;
+      st.hlCanvas.remove();
+      st.hlCanvas = null;
+      st.hlCtx = null;
+    }
+
+    if (!hasInk && !hasHl) {
+      st.renderedScale = this.scale;
+      return;
+    }
+
+    let inkTarget = null;
+    let hlTarget = null;
+    if (hasInk) {
+      inkTarget = this._ensureLayerCanvas(st, 'ink', vw, vh);
+      inkTarget.ctx.setTransform(1, 0, 0, 1, 0, 0);
+      inkTarget.ctx.clearRect(0, 0, inkTarget.pxW, inkTarget.pxH);
+      inkTarget.ctx.setTransform(inkTarget.pxW / vw, 0, 0, inkTarget.pxH / vh, 0, 0);
+    }
+    if (hasHl) {
+      hlTarget = this._ensureLayerCanvas(st, 'hl', vw, vh);
+      hlTarget.ctx.setTransform(1, 0, 0, 1, 0, 0);
+      hlTarget.ctx.clearRect(0, 0, hlTarget.pxW, hlTarget.pxH);
+      hlTarget.ctx.setTransform(hlTarget.pxW / vw, 0, 0, hlTarget.pxH / vh, 0, 0);
+    }
+
+    const lowEnd = this.lowEndMode;
+    for (let i = 0; i < list.length; i++) {
+      const ann = list[i];
+      if (!isCanvasVectorAnnotation(ann)) continue;
+      const selected = this._isSelected(pageId, ann.id);
+      if (isHighlighterLayerAnnotation(ann)) {
+        if (hlTarget) drawAnnotationToCanvas2D(hlTarget.ctx, ann, vw, vh, { selected, lowEnd });
+      } else if (inkTarget) {
+        drawAnnotationToCanvas2D(inkTarget.ctx, ann, vw, vh, { selected, lowEnd });
+      }
+    }
+  }
+
+  // O(1) incremental append-paint for a newly committed single vector stroke (never repaints existing strokes!)
+  _appendPaintVectorAnnotation(pageId, st, ann) {
+    if (!isCanvasVectorAnnotation(ann)) return;
+    st.active = true;
+    const { vw, vh } = this._getPageDims(pageId);
+    const isHl = isHighlighterLayerAnnotation(ann);
+    const target = this._ensureLayerCanvas(st, isHl ? 'hl' : 'ink', vw, vh);
+    if (target.resized) {
+      // Backing size changed (e.g. zoom settled or first allocation while existing strokes exist)
+      const list = this.store.getAnnotations(pageId);
+      if (list.length > 1) {
+        this._repaintVectorCanvases(pageId, st, list);
+        return;
+      }
+    }
+    target.ctx.setTransform(target.pxW / vw, 0, 0, target.pxH / vh, 0, 0);
+    drawAnnotationToCanvas2D(target.ctx, ann, vw, vh, {
+      selected: this._isSelected(pageId, ann.id),
+      lowEnd: this.lowEndMode,
     });
+  }
+
+  // Clipped dirty-rect canvas repaint for O(local strokes) erasing on dense pages (2,000+ strokes)
+  _repaintVectorDirtyRect(pageId, st, anns, dirtyBoundsPt, { vectorDirty, hlDirty }) {
+    if (!dirtyBoundsPt) {
+      this._repaintVectorCanvases(pageId, st, anns);
+      return;
+    }
+    const { vw, vh } = this._getPageDims(pageId);
+    const bw = dirtyBoundsPt.maxX - dirtyBoundsPt.minX;
+    const bh = dirtyBoundsPt.maxY - dirtyBoundsPt.minY;
+    // If dirty rect covers > 45% of page area, a clean full pass is just as fast
+    if (bw * bh > vw * vh * 0.45) {
+      this._repaintVectorCanvases(pageId, st, anns);
+      return;
+    }
+
+    const grid = this._ensureGrid(pageId, st, anns);
+    const minNx = Math.max(0, (dirtyBoundsPt.minX - 6) / vw);
+    const minNy = Math.max(0, (dirtyBoundsPt.minY - 6) / vh);
+    const maxNx = Math.min(1, (dirtyBoundsPt.maxX + 6) / vw);
+    const maxNy = Math.min(1, (dirtyBoundsPt.maxY + 6) / vh);
+    const overlapIds = grid.queryRect(minNx, minNy, maxNx, maxNy);
+    const lowEnd = this.lowEndMode;
+
+    const paintLayer = (kind) => {
+      const isHl = kind === 'hl';
+      const canvas = isHl ? st.hlCanvas : st.inkCanvas;
+      const ctx = isHl ? st.hlCtx : st.inkCtx;
+      if (!canvas || !ctx || canvas.width === 0 || canvas.height === 0) {
+        this._repaintVectorCanvases(pageId, st, anns);
+        return;
+      }
+      const sx = canvas.width / vw;
+      const sy = canvas.height / vh;
+      // Snap clip rect outward to whole device pixels so AA edges never leave 1px ghost fringes
+      const px0 = Math.max(0, Math.floor(dirtyBoundsPt.minX * sx) - 2);
+      const py0 = Math.max(0, Math.floor(dirtyBoundsPt.minY * sy) - 2);
+      const px1 = Math.min(canvas.width, Math.ceil(dirtyBoundsPt.maxX * sx) + 2);
+      const py1 = Math.min(canvas.height, Math.ceil(dirtyBoundsPt.maxY * sy) + 2);
+      const pw = px1 - px0;
+      const ph = py1 - py0;
+      if (pw <= 0 || ph <= 0) return;
+
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.beginPath();
+      ctx.rect(px0, py0, pw, ph);
+      ctx.clip();
+      ctx.clearRect(px0, py0, pw, ph);
+      ctx.setTransform(sx, 0, 0, sy, 0, 0);
+
+      for (let i = 0; i < anns.length; i++) {
+        const ann = anns[i];
+        if (!overlapIds.has(ann.id)) continue;
+        if (!isCanvasVectorAnnotation(ann)) continue;
+        if (isHighlighterLayerAnnotation(ann) !== isHl) continue;
+        drawAnnotationToCanvas2D(ctx, ann, vw, vh, {
+          selected: this._isSelected(pageId, ann.id),
+          lowEnd,
+        });
+      }
+      ctx.restore();
+    };
+
+    if (vectorDirty) paintLayer('ink');
+    if (hlDirty) paintLayer('hl');
+  }
+
+  _renderDomLayer(pageId, st, anns = null) {
+    const list = anns || this.store.getAnnotations(pageId);
+    const domLayer = st.domLayer;
+    domLayer.textContent = '';
 
     const isMultiSelected = this.selection && this.selection.pageId === pageId && this.selection.ids.size > 0;
-    let hasSvg = false;
+    const { vw, vh } = this._getPageDims(pageId);
 
-    for (const ann of anns) {
+    for (let i = 0; i < list.length; i++) {
+      const ann = list[i];
+      if (isCanvasVectorAnnotation(ann)) continue;
       const isSelected = this._isSelected(pageId, ann.id);
 
-      if (ann.type === 'highlight' || ann.type === 'underline' || ann.type === 'strikeout') {
-        hasSvg = true;
-        const rects = Array.isArray(ann.rects) && ann.rects.length ? ann.rects : [{ x: ann.x, y: ann.y, w: ann.w, h: ann.h }];
-        for (const r of rects) {
-          if (ann.type === 'highlight') {
-            svg.appendChild(svgEl('rect', {
-              x: r.x * vw,
-              y: r.y * vh,
-              width: r.w * vw,
-              height: r.h * vh,
-              fill: ann.color || '#f59e0b',
-              'fill-opacity': ann.opacity ?? 0.35,
-            }));
-          } else {
-            const y = (ann.type === 'underline' ? r.y + r.h : r.y + r.h * 0.5) * vh;
-            svg.appendChild(svgEl('line', {
-              x1: r.x * vw,
-              y1: y,
-              x2: (r.x + r.w) * vw,
-              y2: y,
-              stroke: ann.color || '#e11d48',
-              'stroke-width': ann.strokeWidth || 1.6,
-              'stroke-linecap': 'round',
-            }));
-          }
-        }
-        const first = rects[0];
-        if (first) {
-          const hit = document.createElement('div');
-          hit.className = `annot-hit${isSelected ? ' selected' : ''}`;
-          hit.style.left = `${first.x * 100}%`;
-          hit.style.top = `${first.y * 100}%`;
-          hit.style.width = `${first.w * 100}%`;
-          hit.style.height = `${first.h * 100}%`;
-          hit.addEventListener('pointerdown', (e) => this._onAnnotSelect(e, pageId, ann));
-          overlay.appendChild(hit);
-        }
-      } else if (ann.type === 'draw' && Array.isArray(ann.points) && ann.points.length >= 1) {
-        hasSvg = true;
-        const sw = Math.max(0.4, Number(ann.strokeWidth) || 2.5);
-        const col = ann.color || '#1473e6';
-        const op = typeof ann.opacity === 'number' ? ann.opacity : 1;
-        const isHl = Boolean(ann.isHighlighter);
-        const dot = Boolean(ann.isDot) || isStrokeDot(ann.points, vw, vh, sw);
-
-        if (dot) {
-          const c = dotCenter(ann.points);
-          const hitCircle = svgEl('circle', {
-            class: 'annot-svg-hit',
-            cx: (c.x * vw).toFixed(2),
-            cy: (c.y * vh).toFixed(2),
-            r: Math.max(6, sw * 0.8).toFixed(2),
-            fill: 'transparent',
-            'pointer-events': 'all',
-          });
-          hitCircle.addEventListener('pointerdown', (e) => this._onAnnotSelect(e, pageId, ann));
-
-          const circle = svgEl('circle', {
-            ...(isHl ? { class: 'annot-highlighter-path' } : {}),
-            cx: (c.x * vw).toFixed(2),
-            cy: (c.y * vh).toFixed(2),
-            r: Math.max(0.75, sw * 0.5).toFixed(2),
-            fill: col,
-            'fill-opacity': op,
-            'pointer-events': 'none',
-          });
-          if (isSelected) {
-            circle.setAttribute('stroke', '#1473e6');
-            circle.setAttribute('stroke-width', '1.4');
-          }
-          svg.append(circle, hitCircle);
-        } else {
-          const d = buildSvgPathD(ann.points, vw, vh, Boolean(ann.smoothed));
-          const hitPath = svgEl('path', {
-            class: 'annot-svg-hit',
-            d,
-            fill: 'none',
-            stroke: 'transparent',
-            'stroke-width': Math.max(12, sw + 8),
-            'stroke-linecap': 'round',
-            'stroke-linejoin': 'round',
-            'pointer-events': 'stroke',
-          });
-          hitPath.addEventListener('pointerdown', (e) => this._onAnnotSelect(e, pageId, ann));
-
-          const path = svgEl('path', {
-            ...(isHl ? { class: 'annot-highlighter-path' } : {}),
-            d,
-            fill: 'none',
-            stroke: col,
-            'stroke-opacity': op,
-            'stroke-width': sw,
-            'stroke-linecap': 'round',
-            'stroke-linejoin': 'round',
-            'pointer-events': 'none',
-          });
-          if (isSelected) {
-            const halo = svgEl('path', {
-              d,
-              fill: 'none',
-              stroke: '#1473e6',
-              'stroke-opacity': 0.35,
-              'stroke-width': sw + 4,
-              'stroke-linecap': 'round',
-              'stroke-linejoin': 'round',
-              'pointer-events': 'none',
-            });
-            svg.append(halo, path, hitPath);
-          } else {
-            svg.append(path, hitPath);
-          }
-        }
-      } else if (ann.type === 'shape') {
-        hasSvg = true;
-        const sw = Math.max(1, Number(ann.strokeWidth) || 2);
-        const common = {
-          stroke: ann.color || '#1473e6',
-          'stroke-width': sw,
-          fill: 'none',
-          'pointer-events': 'visiblePainted',
-        };
-        let node;
-        if (ann.shape === 'rect') {
-          node = svgEl('rect', { ...common, x: ann.x * vw, y: ann.y * vh, width: ann.w * vw, height: ann.h * vh });
-        } else if (ann.shape === 'ellipse') {
-          node = svgEl('ellipse', {
-            ...common,
-            cx: (ann.x + ann.w * 0.5) * vw,
-            cy: (ann.y + ann.h * 0.5) * vh,
-            rx: ann.w * vw * 0.5,
-            ry: ann.h * vh * 0.5,
-          });
-        } else {
-          const x1 = (ann.x1 ?? ann.x) * vw;
-          const y1 = (ann.y1 ?? ann.y) * vh;
-          const x2 = (ann.x2 ?? (ann.x + ann.w)) * vw;
-          const y2 = (ann.y2 ?? (ann.y + ann.h)) * vh;
-          node = svgEl('line', { ...common, x1, y1, x2, y2, 'stroke-linecap': 'round' });
-          if (ann.shape === 'arrow') {
-            const ang = Math.atan2(y2 - y1, x2 - x1);
-            const len = Math.max(8, sw * 4);
-            svg.appendChild(svgEl('polyline', {
-              points: `${x2 - len * Math.cos(ang - 0.52)},${y2 - len * Math.sin(ang - 0.52)} ${x2},${y2} ${x2 - len * Math.cos(ang + 0.52)},${y2 - len * Math.sin(ang + 0.52)}`,
-              fill: 'none',
-              stroke: ann.color || '#1473e6',
-              'stroke-width': sw,
-              'stroke-linecap': 'round',
-              'stroke-linejoin': 'round',
-            }));
-          }
-        }
-        node.classList.add('annot-svg-hit');
-        node.addEventListener('pointerdown', (e) => this._onAnnotSelect(e, pageId, ann));
-        svg.appendChild(node);
-      } else if (ann.type === 'redact') {
+      if (ann.type === 'redact') {
         const el = document.createElement('div');
+        el.dataset.annId = ann.id;
         el.className = `annot-redact${isSelected ? ' selected' : ''}`;
         el.style.left = `${ann.x * 100}%`;
         el.style.top = `${ann.y * 100}%`;
         el.style.width = `${ann.w * 100}%`;
         el.style.height = `${ann.h * 100}%`;
-        el.addEventListener('pointerdown', (e) => this._onAnnotDrag(e, pageId, overlay, ann));
+        el.addEventListener('pointerdown', (e) => this._onAnnotDrag(e, pageId, st.overlay, el, ann));
         if (isSelected && !isMultiSelected) this._appendDeleteHandle(el, pageId, ann.id);
-        overlay.appendChild(el);
+        domLayer.appendChild(el);
       } else if (ann.type === 'text') {
         const el = document.createElement('div');
+        el.dataset.annId = ann.id;
         el.className = `annot-text${isSelected ? ' selected' : ''}`;
         el.style.left = `${ann.x * 100}%`;
         el.style.top = `${ann.y * 100}%`;
@@ -419,26 +644,28 @@ export class EditorOverlayManager {
         el.style.fontStyle = ann.italic ? 'italic' : 'normal';
         el.dir = ann.rtl || /[\u0600-\u06FF]/.test(ann.text || '') ? 'rtl' : 'ltr';
         el.textContent = ann.text || '';
-        el.addEventListener('pointerdown', (e) => this._onAnnotDrag(e, pageId, overlay, ann));
+        el.addEventListener('pointerdown', (e) => this._onAnnotDrag(e, pageId, st.overlay, el, ann));
         el.addEventListener('dblclick', (e) => {
           e.stopPropagation();
-          this._openInlineTextEditor(pageId, overlay, ann);
+          this._openInlineTextEditor(pageId, st.overlay, ann);
         });
         if (isSelected && !isMultiSelected) this._appendDeleteHandle(el, pageId, ann.id);
-        overlay.appendChild(el);
+        domLayer.appendChild(el);
       } else if (ann.type === 'note') {
         const el = document.createElement('button');
         el.type = 'button';
+        el.dataset.annId = ann.id;
         el.className = `annot-note-pin${ann.done ? ' done' : ''}${isSelected ? ' selected' : ''}`;
         el.style.left = `${ann.x * 100}%`;
         el.style.top = `${ann.y * 100}%`;
         el.style.background = ann.color || '#f59e0b';
         el.title = ann.text || '';
         el.textContent = '✎';
-        el.addEventListener('pointerdown', (e) => this._onAnnotDrag(e, pageId, overlay, ann));
-        overlay.appendChild(el);
+        el.addEventListener('pointerdown', (e) => this._onAnnotDrag(e, pageId, st.overlay, el, ann));
+        domLayer.appendChild(el);
       } else if (ann.type === 'stamp') {
         const el = document.createElement('div');
+        el.dataset.annId = ann.id;
         el.className = `annot-stamp${isSelected ? ' selected' : ''}`;
         el.style.left = `${ann.x * 100}%`;
         el.style.top = `${ann.y * 100}%`;
@@ -447,11 +674,12 @@ export class EditorOverlayManager {
         el.style.color = ann.color || '#e11d48';
         el.style.borderColor = ann.color || '#e11d48';
         el.textContent = ann.text || 'APPROVED';
-        el.addEventListener('pointerdown', (e) => this._onAnnotDrag(e, pageId, overlay, ann));
+        el.addEventListener('pointerdown', (e) => this._onAnnotDrag(e, pageId, st.overlay, el, ann));
         if (isSelected && !isMultiSelected) this._appendDeleteHandle(el, pageId, ann.id);
-        overlay.appendChild(el);
+        domLayer.appendChild(el);
       } else if ((ann.type === 'image' || ann.type === 'signature') && ann.dataUrl) {
         const wrap = document.createElement('div');
+        wrap.dataset.annId = ann.id;
         wrap.className = `annot-image${isSelected ? ' selected' : ''}`;
         wrap.style.left = `${ann.x * 100}%`;
         wrap.style.top = `${ann.y * 100}%`;
@@ -461,35 +689,32 @@ export class EditorOverlayManager {
         img.src = ann.dataUrl;
         img.draggable = false;
         wrap.appendChild(img);
-        wrap.addEventListener('pointerdown', (e) => this._onAnnotDrag(e, pageId, overlay, ann));
+        wrap.addEventListener('pointerdown', (e) => this._onAnnotDrag(e, pageId, st.overlay, wrap, ann));
         if (isSelected && !isMultiSelected) {
-          this._appendResizeHandle(wrap, pageId, overlay, ann);
+          this._appendResizeHandle(wrap, pageId, st.overlay, ann);
           this._appendDeleteHandle(wrap, pageId, ann.id);
         }
-        overlay.appendChild(wrap);
+        domLayer.appendChild(wrap);
       }
     }
 
-    if (hasSvg) {
-      overlay.prepend(svg);
-    }
-
-    // Render Xournal++-style interactive selection bounding box for selected stroke(s)/object(s)
+    // Xournal++-style interactive selection bounding box for selected stroke(s)/object(s)
     if (isMultiSelected) {
-      const selectedAnns = anns.filter((a) => this.selection.ids.has(a.id));
+      const selectedAnns = list.filter((a) => this.selection.ids.has(a.id));
       const needsGroupBox =
         selectedAnns.length > 1 ||
-        selectedAnns.some((a) => a.type === 'draw' || a.type === 'shape' || a.type === 'highlight' || a.type === 'underline' || a.type === 'strikeout') ||
+        selectedAnns.some((a) => isCanvasVectorAnnotation(a)) ||
         this.tool === 'select-region';
       if (selectedAnns.length > 0 && needsGroupBox) {
         const box = computeGroupBounds(selectedAnns, vw, vh);
-        if (box) this._renderGroupSelectionBox(pageId, overlay, box, selectedAnns.length);
+        if (box) this._renderGroupSelectionBox(pageId, st, box, selectedAnns.length);
       }
     }
   }
 
-  _renderGroupSelectionBox(pageId, overlay, box, count) {
+  _renderGroupSelectionBox(pageId, st, box, count) {
     const labels = this.getLabels();
+    const overlay = st.overlay;
     const el = document.createElement('div');
     el.className = 'selection-group-box';
     const w = Math.max(0.015, box.maxX - box.minX);
@@ -499,7 +724,6 @@ export class EditorOverlayManager {
     el.style.width = `${w * 100}%`;
     el.style.height = `${h * 100}%`;
 
-    // Floating toolbar above selection box (count badge, Duplicate, Delete)
     const bar = document.createElement('div');
     bar.className = 'selection-group-bar';
     const badge = document.createElement('span');
@@ -529,7 +753,7 @@ export class EditorOverlayManager {
     bar.append(badge, dupBtn, delBtn);
     el.appendChild(bar);
 
-    // Drag body to move all selected strokes/annotations together (single Undo!)
+    // Drag body to move all selected strokes/annotations together (1 rAF/frame + 1 compact Undo transaction)
     el.addEventListener('pointerdown', (e) => {
       if (e.target.closest('button') || e.target.classList.contains('annot-resize-handle')) return;
       e.stopPropagation();
@@ -540,17 +764,20 @@ export class EditorOverlayManager {
       const selIds = [...this.selection.ids];
       const origSnapshot = this.store.getAnnotations(pageId).filter((a) => this.selection.ids.has(a.id));
       const origMap = new Map(origSnapshot.map((a) => [a.id, a]));
-      let didPush = false;
+      let startedTx = false;
+      let moveRaf = null;
+      let latestEv = null;
 
-      const onMove = (ev) => {
-        const rawDx = ev.clientX - startX;
-        const rawDy = ev.clientY - startY;
-        if (!didPush && Math.hypot(rawDx, rawDy) < 2) return;
-        if (!didPush) {
-          this.store.pushSnapshot();
-          didPush = true;
+      const applyMove = () => {
+        moveRaf = null;
+        if (!latestEv) return;
+        const rawDx = latestEv.clientX - startX;
+        const rawDy = latestEv.clientY - startY;
+        if (!startedTx && Math.hypot(rawDx, rawDy) < 2) return;
+        if (!startedTx) {
+          this.store.beginPageTransaction(pageId);
+          startedTx = true;
         }
-        // Clamp group delta so nothing clips off-page
         let dx = rawDx / rect.width;
         let dy = rawDy / rect.height;
         dx = Math.max(-box.minX, Math.min(1 - box.maxX, dx));
@@ -560,22 +787,39 @@ export class EditorOverlayManager {
           pageId,
           selIds,
           (ann) => translateAnnotation(origMap.get(ann.id) || ann, dx, dy),
-          false
+          false,
+          true
         );
-        this.renderPage(pageId);
+        st.gridDirty = true;
+        this._repaintVectorCanvases(pageId, st);
+        el.style.transform = `translate3d(${dx * rect.width}px, ${dy * rect.height}px, 0)`;
+      };
+
+      const onMove = (ev) => {
+        latestEv = ev;
+        if (!moveRaf) moveRaf = requestAnimationFrame(applyMove);
       };
 
       const onUp = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onUp);
+        if (moveRaf) {
+          cancelAnimationFrame(moveRaf);
+          applyMove();
+        }
+        el.style.transform = '';
+        if (startedTx) {
+          this.store.commitPageTransaction(pageId);
+          this.renderPage(pageId);
+        }
       };
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onUp);
     });
 
-    // Bottom-right scale handle for resizing selected strokes/group cleanly
+    // Bottom-right scale handle (rAF-batched + 1 compact Undo transaction)
     const resize = document.createElement('div');
     resize.className = 'annot-resize-handle';
     resize.addEventListener('pointerdown', (e) => {
@@ -587,11 +831,15 @@ export class EditorOverlayManager {
       const selIds = [...this.selection.ids];
       const origSnapshot = this.store.getAnnotations(pageId).filter((a) => this.selection.ids.has(a.id));
       const origMap = new Map(origSnapshot.map((a) => [a.id, a]));
-      this.store.pushSnapshot();
+      this.store.beginPageTransaction(pageId);
+      let resizeRaf = null;
+      let latestEv = null;
 
-      const onMove = (ev) => {
-        const dx = (ev.clientX - startX) / rect.width;
-        const dy = (ev.clientY - startY) / rect.height;
+      const applyResize = () => {
+        resizeRaf = null;
+        if (!latestEv) return;
+        const dx = (latestEv.clientX - startX) / rect.width;
+        const dy = (latestEv.clientY - startY) / rect.height;
         const newBox = {
           minX: box.minX,
           minY: box.minY,
@@ -602,15 +850,30 @@ export class EditorOverlayManager {
           pageId,
           selIds,
           (ann) => scaleAnnotationInGroup(origMap.get(ann.id) || ann, box, newBox),
-          false
+          false,
+          true
         );
-        this.renderPage(pageId);
+        st.gridDirty = true;
+        this._repaintVectorCanvases(pageId, st);
+        el.style.width = `${Math.max(0.015, newBox.maxX - newBox.minX) * 100}%`;
+        el.style.height = `${Math.max(0.015, newBox.maxY - newBox.minY) * 100}%`;
+      };
+
+      const onMove = (ev) => {
+        latestEv = ev;
+        if (!resizeRaf) resizeRaf = requestAnimationFrame(applyResize);
       };
 
       const onUp = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onUp);
+        if (resizeRaf) {
+          cancelAnimationFrame(resizeRaf);
+          applyResize();
+        }
+        this.store.commitPageTransaction(pageId);
+        this.renderPage(pageId);
       };
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
@@ -618,7 +881,7 @@ export class EditorOverlayManager {
     });
     el.appendChild(resize);
 
-    overlay.appendChild(el);
+    st.domLayer.appendChild(el);
   }
 
   _appendDeleteHandle(parent, pageId, annId) {
@@ -645,20 +908,30 @@ export class EditorOverlayManager {
       const rect = overlay.getBoundingClientRect();
       const aspect = (ann.w * rect.width) / Math.max(1, ann.h * rect.height);
       const startX = e.clientX;
-      this.store.pushSnapshot();
+      let newW = ann.w;
+      let newH = ann.h;
+      let moved = false;
+
       const onMove = (ev) => {
         const dx = (ev.clientX - startX) / rect.width;
-        const newW = Math.max(0.04, Math.min(0.95 - ann.x, ann.w + dx));
-        const newH = Math.max(0.02, (newW * rect.width) / aspect / rect.height);
-        this.store.updateAnnotation(pageId, ann.id, { w: newW, h: newH }, false);
-        this.renderPage(pageId);
+        newW = Math.max(0.04, Math.min(0.95 - ann.x, ann.w + dx));
+        newH = Math.max(0.02, (newW * rect.width) / aspect / rect.height);
+        moved = true;
+        parent.style.width = `${newW * 100}%`;
+        parent.style.height = `${newH * 100}%`;
       };
       const onUp = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        if (moved) {
+          this.store.updateAnnotation(pageId, ann.id, { w: newW, h: newH });
+          this.renderPage(pageId);
+        }
       };
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
     });
     parent.appendChild(handle);
   }
@@ -676,10 +949,17 @@ export class EditorOverlayManager {
     }
   }
 
-  _onAnnotDrag(e, pageId, overlay, ann) {
+  // GPU-composited single DOM annotation drag (zero DOM rebuilds during drag, 1 Undo delta on release)
+  _onAnnotDrag(e, pageId, overlay, el, ann) {
     if (this.tool !== 'select' && this.tool !== 'select-region') return;
     e.stopPropagation();
-    this.selectIds(pageId, [ann.id]);
+    let liveEl = el;
+    if (!this._isSelected(pageId, ann.id) || (this.selection && this.selection.ids.size > 1)) {
+      this.selectIds(pageId, [ann.id]);
+      const st = this.pages.get(pageId);
+      const found = st?.domLayer?.querySelector(`[data-ann-id="${ann.id}"]`);
+      if (found) liveEl = found;
+    }
 
     const rect = overlay.getBoundingClientRect();
     const startX = e.clientX;
@@ -687,27 +967,34 @@ export class EditorOverlayManager {
     const origX = ann.x;
     const origY = ann.y;
     let moved = false;
+    let nx = origX;
+    let ny = origY;
 
     const onMove = (ev) => {
-      const dx = (ev.clientX - startX) / rect.width;
-      const dy = (ev.clientY - startY) / rect.height;
-      if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 3) return;
-      if (!moved) {
-        this.store.pushSnapshot();
-        moved = true;
-      }
-      const nx = Math.max(0, Math.min(0.96, origX + dx));
-      const ny = Math.max(0, Math.min(0.96, origY + dy));
-      this.store.updateAnnotation(pageId, ann.id, { x: nx, y: ny }, false);
-      this.renderPage(pageId);
+      const rawDx = ev.clientX - startX;
+      const rawDy = ev.clientY - startY;
+      if (!moved && rawDx * rawDx + rawDy * rawDy < 9) return;
+      moved = true;
+      nx = Math.max(0, Math.min(0.96, origX + rawDx / rect.width));
+      ny = Math.max(0, Math.min(0.96, origY + rawDy / rect.height));
+      liveEl.style.left = `${nx * 100}%`;
+      liveEl.style.top = `${ny * 100}%`;
     };
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      if (moved) {
+        this.store.updateAnnotation(pageId, ann.id, { x: nx, y: ny });
+        this.renderPage(pageId);
+      }
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   }
+
+  // --- Zero-Delay Hardware OS SVG Eraser Cursor (<= 122px) + GPU translate3d Fallback (> 122px) ---
 
   _initEraserCursor() {
     const cursor = document.createElement('div');
@@ -717,32 +1004,102 @@ export class EditorOverlayManager {
     this._eraserCursor = cursor;
   }
 
-  _updateEraserCursor(e, pageId, overlay) {
-    if (!this._eraserCursor) return;
-    const rect = overlay.getBoundingClientRect();
-    const { vw } = this._getPageDims(pageId);
-    const pxPerPt = rect.width / Math.max(1, vw);
-    const diameter = Math.max(8, this.eraserRadius * 2 * pxPerPt);
-    this._eraserCursor.style.width = `${diameter}px`;
-    this._eraserCursor.style.height = `${diameter}px`;
-    this._eraserCursor.style.left = `${e.clientX}px`;
-    this._eraserCursor.style.top = `${e.clientY}px`;
-    this._eraserCursor.dataset.mode = this.eraserMode;
-    this._eraserCursor.classList.remove('hidden');
+  _refreshEraserCursorCss() {
+    const cssDiam = Math.max(6, Math.round(this.eraserRadius * 2 * CSS_PT_TO_PX * this.scale));
+    const key = `${cssDiam}:${this.eraserMode}`;
+    if (key === this._lastEraserCursorKey) return;
+    this._lastEraserCursorKey = key;
+
+    if (cssDiam <= HW_ERASER_MAX_PX) {
+      this._useHwEraserCursor = true;
+      const { url } = buildEraserCursorDataUrl(cssDiam, this.eraserMode);
+      this.scrollContainer.style.setProperty('--eraser-cursor', url);
+      this.scrollContainer.dataset.eraserHw = '1';
+      this._hideEraserCursor();
+    } else {
+      this._useHwEraserCursor = false;
+      this.scrollContainer.style.setProperty('--eraser-cursor', 'none');
+      this.scrollContainer.dataset.eraserHw = '0';
+      this._eraserHalfPx = cssDiam * 0.5;
+      if (this._eraserCursor) {
+        this._eraserCursor.style.width = `${cssDiam}px`;
+        this._eraserCursor.style.height = `${cssDiam}px`;
+        this._eraserCursor.dataset.mode = this.eraserMode;
+      }
+    }
+  }
+
+  // Pure GPU-composited transform update ONLY used when diameter > 122px (zero layout read, zero reflow!)
+  _moveFallbackEraserCursor(e) {
+    if (this._useHwEraserCursor || !this._eraserCursor) return;
+    const x = e.clientX - this._eraserHalfPx;
+    const y = e.clientY - this._eraserHalfPx;
+    this._eraserCursor.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    if (this._eraserCursor.classList.contains('hidden')) {
+      this._eraserCursor.classList.remove('hidden');
+    }
   }
 
   _hideEraserCursor() {
-    if (this._eraserCursor) this._eraserCursor.classList.add('hidden');
+    if (this._eraserCursor && !this._eraserCursor.classList.contains('hidden')) {
+      this._eraserCursor.classList.add('hidden');
+    }
   }
 
-  _bindOverlayEvents(pageId, overlay) {
+  _bindOverlayEvents(pageId, overlay, state) {
+    // Support clicking canvas-rendered strokes/shapes/highlights in 'select' mode without blocking PDF text selection
+    const pageInner = overlay.parentElement;
+    if (pageInner) {
+      pageInner.addEventListener('pointerdown', (e) => {
+        if (this.tool !== 'select' || e.button !== 0) return;
+        if (e.target.closest('.annot-dom-layer') || e.target.closest('.pdf-form-layer')) return;
+        const anns = this.store.getAnnotations(pageId);
+        if (!anns.length) {
+          this.clearSelection();
+          return;
+        }
+        const rect = overlay.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+        const { vw, vh } = this._getPageDims(pageId);
+        const grid = this._ensureGrid(pageId, state, anns);
+        const padX = 12 / vw;
+        const padY = 12 / vh;
+        const candidates = grid.queryRect(nx - padX, ny - padY, nx + padX, ny + padY);
+        if (!candidates.size) {
+          this.clearSelection();
+          return;
+        }
+        const hit = hitTestVectorAnnotationAt(anns, nx, ny, vw, vh, candidates);
+        if (hit) {
+          this._onAnnotSelect(e, pageId, hit);
+        } else {
+          this.clearSelection();
+        }
+      });
+    }
+
+    // Hover listener: ZERO work in hardware cursor mode (<=122px) unless stylus tail toggles hardware eraser!
     overlay.addEventListener('pointermove', (e) => {
-      const hwEraser = e.pointerType === 'pen' && (e.buttons & 32);
-      if (this.tool === 'eraser' || ((this.tool === 'draw' || this.tool === 'highlight') && hwEraser)) {
-        this._updateEraserCursor(e, pageId, overlay);
+      if (this.tool === 'draw' || this.tool === 'highlight') {
+        const hwEraser = e.pointerType === 'pen' && Boolean(e.buttons & 32);
+        if (hwEraser) {
+          if (overlay.dataset.hwEraser !== '1') overlay.dataset.hwEraser = '1';
+          if (!this._useHwEraserCursor) this._moveFallbackEraserCursor(e);
+        } else if (overlay.dataset.hwEraser === '1') {
+          delete overlay.dataset.hwEraser;
+          this._hideEraserCursor();
+        }
+        return;
+      }
+      if (this.tool === 'eraser' && !this._useHwEraserCursor) {
+        this._moveFallbackEraserCursor(e);
       }
     });
+
     overlay.addEventListener('pointerleave', () => {
+      if (overlay.dataset.hwEraser) delete overlay.dataset.hwEraser;
       this._hideEraserCursor();
     });
 
@@ -752,7 +1109,7 @@ export class EditorOverlayManager {
         return;
       }
 
-      const isHardwareEraser = e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32));
+      const isHardwareEraser = e.pointerType === 'pen' && (e.button === 5 || Boolean(e.buttons & 32));
       if (e.button !== 0 && !isHardwareEraser) return;
 
       const rect = overlay.getBoundingClientRect();
@@ -760,15 +1117,16 @@ export class EditorOverlayManager {
       const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
 
       if (this.tool === 'select-region') {
-        if (e.target !== overlay) return;
+        if (e.target !== overlay && !e.target.classList.contains('annot-canvas')) return;
         e.preventDefault();
-        this._handleRegionSelect(e, pageId, overlay, rect, nx, ny);
+        this._handleRegionSelect(e, pageId, state, rect, nx, ny);
         return;
       }
 
       if (this.tool === 'eraser' || ((this.tool === 'draw' || this.tool === 'highlight') && isHardwareEraser)) {
         e.preventDefault();
-        this._handleErase(e, pageId, overlay, rect, nx, ny);
+        if (isHardwareEraser) overlay.dataset.hwEraser = '1';
+        this._handleErase(e, pageId, state, rect, nx, ny);
         return;
       }
 
@@ -817,24 +1175,25 @@ export class EditorOverlayManager {
 
       if (this.tool === 'draw') {
         e.preventDefault();
-        this._handleFreehand(e, pageId, overlay, rect, nx, ny, { isHighlighter: false });
+        this._handleFreehand(e, pageId, state, rect, nx, ny, { isHighlighter: false });
         return;
       }
 
       if (this.tool === 'highlight') {
         e.preventDefault();
-        this._handleFreehand(e, pageId, overlay, rect, nx, ny, { isHighlighter: true });
+        this._handleFreehand(e, pageId, state, rect, nx, ny, { isHighlighter: true });
         return;
       }
 
       if (['underline', 'strikeout', 'rect', 'ellipse', 'line', 'arrow', 'redact'].includes(this.tool)) {
         e.preventDefault();
-        this._handleDragBox(e, pageId, overlay, rect, nx, ny, this.tool);
+        this._handleDragBox(e, pageId, state, rect, nx, ny, this.tool);
       }
     });
   }
 
-  _handleRegionSelect(startEvent, pageId, overlay, rect, startX, startY) {
+  _handleRegionSelect(startEvent, pageId, state, rect, startX, startY) {
+    const overlay = state.overlay;
     overlay.setPointerCapture(startEvent.pointerId);
     const marquee = document.createElement('div');
     marquee.className = 'region-select-marquee';
@@ -869,20 +1228,22 @@ export class EditorOverlayManager {
       const y = Math.min(startY, endY);
       const w = Math.abs(endX - startX);
       const h = Math.abs(endY - startY);
+      const anns = this.store.getAnnotations(pageId);
 
       if (w < 0.005 && h < 0.005) {
-        // Point click: test tiny hit box around click point
-        const padX = 8 / vw;
-        const padY = 8 / vh;
-        const hits = findAnnotationsInRect(
-          this.store.getAnnotations(pageId),
-          { x: x - padX, y: y - padY, w: padX * 2, h: padY * 2 },
-          vw,
-          vh
-        );
-        this.selectIds(pageId, hits.length ? [hits[hits.length - 1]] : []);
+        const grid = this._ensureGrid(pageId, state, anns);
+        const padX = 12 / vw;
+        const padY = 12 / vh;
+        const candidates = grid.queryRect(x - padX, y - padY, x + padX, y + padY);
+        const hit = hitTestVectorAnnotationAt(anns, x, y, vw, vh, candidates);
+        if (hit) {
+          this.selectIds(pageId, [hit.id]);
+        } else {
+          const hits = findAnnotationsInRect(anns, { x: x - padX, y: y - padY, w: padX * 2, h: padY * 2 }, vw, vh);
+          this.selectIds(pageId, hits.length ? [hits[hits.length - 1]] : []);
+        }
       } else {
-        const hits = findAnnotationsInRect(this.store.getAnnotations(pageId), { x, y, w, h }, vw, vh);
+        const hits = findAnnotationsInRect(anns, { x, y, w, h }, vw, vh);
         this.selectIds(pageId, hits);
       }
     };
@@ -892,7 +1253,45 @@ export class EditorOverlayManager {
     overlay.addEventListener('pointercancel', finish);
   }
 
-  _handleFreehand(startEvent, pageId, overlay, rect, startX, startY, { isHighlighter = false } = {}) {
+  _acquireActiveCanvas(overlay, vw, vh, { isHighlighter, opacity }) {
+    if (!this._activeCanvas) {
+      this._activeCanvas = document.createElement('canvas');
+      this._activeCanvas.dir = 'ltr';
+      this._activeCtx = this._activeCanvas.getContext('2d', { alpha: true });
+    }
+    const { pxW, pxH } = this._computeCanvasBacking(vw, vh);
+    const canvas = this._activeCanvas;
+    const ctx = this._activeCtx;
+    canvas.className = isHighlighter
+      ? 'annot-canvas annot-active-canvas annot-hl-active'
+      : 'annot-canvas annot-active-canvas';
+    const effOp = isHighlighter && this.lowEndMode ? Math.min(0.42, opacity) : opacity;
+    canvas.style.opacity = isHighlighter ? String(effOp) : '1';
+    if (canvas.width !== pxW || canvas.height !== pxH) {
+      canvas.width = pxW;
+      canvas.height = pxH;
+    } else {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, pxW, pxH);
+    }
+    ctx.setTransform(pxW / vw, 0, 0, pxH / vh, 0, 0);
+    overlay.appendChild(canvas);
+    return { canvas, ctx, pxW, pxH };
+  }
+
+  _releaseActiveCanvas() {
+    if (!this._activeCanvas) return;
+    if (this._activeCtx) {
+      this._activeCtx.setTransform(1, 0, 0, 1, 0, 0);
+      this._activeCtx.clearRect(0, 0, this._activeCanvas.width, this._activeCanvas.height);
+    }
+    this._activeCanvas.remove();
+  }
+
+  // O(1) incremental rAF-batched live Canvas2D stroke capture -> O(1) append-paint on pointerup
+  _handleFreehand(startEvent, pageId, state, rect, startX, startY, { isHighlighter = false } = {}) {
+    const overlay = state.overlay;
+    state.active = true;
     overlay.setPointerCapture(startEvent.pointerId);
     const { vw, vh } = this._getPageDims(pageId);
     const sw = isHighlighter
@@ -900,6 +1299,7 @@ export class EditorOverlayManager {
       : Math.max(0.4, Number(this.strokeWidth) || 2.5);
     const col = isHighlighter ? this.highlightColor : this.color;
     const op = isHighlighter ? this.highlightOpacity : 1;
+    const useSmooth = isHighlighter ? true : this.stabilizerEnabled;
 
     const stabilizer = new StrokeStabilizer({
       enabled: isHighlighter ? true : this.stabilizerEnabled,
@@ -910,54 +1310,89 @@ export class EditorOverlayManager {
     });
     stabilizer.start({ x: startX, y: startY });
 
-    const previewSvg = svgEl('svg', {
-      class: 'annot-svg preview',
-      viewBox: `0 0 ${vw} ${vh}`,
-      preserveAspectRatio: 'none',
-    });
-    const dotPreview = svgEl('circle', {
-      ...(isHighlighter ? { class: 'annot-highlighter-path' } : {}),
-      cx: (startX * vw).toFixed(2),
-      cy: (startY * vh).toFixed(2),
-      r: Math.max(0.75, sw * 0.5).toFixed(2),
-      fill: col,
-      'fill-opacity': op,
-    });
-    const pathPreview = svgEl('path', {
-      ...(isHighlighter ? { class: 'annot-highlighter-path' } : {}),
-      d: '',
-      fill: 'none',
-      stroke: col,
-      'stroke-opacity': op,
-      'stroke-width': sw,
-      'stroke-linecap': 'round',
-      'stroke-linejoin': 'round',
-    });
-    previewSvg.append(dotPreview, pathPreview);
-    overlay.appendChild(previewSvg);
+    const { ctx, pxW, pxH } = this._acquireActiveCanvas(overlay, vw, vh, { isHighlighter, opacity: op });
+    // Draw live stroke at globalAlpha = 1; for highlighters CSS canvas opacity prevents joint double-darkening!
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = col;
+    ctx.fillStyle = col;
+    ctx.lineWidth = sw;
+    ctx.globalAlpha = 1;
 
-    let lastClientPt = { x: startX, y: startY };
+    // Immediate tap dot feedback
+    ctx.beginPath();
+    ctx.arc(startX * vw, startY * vh, Math.max(0.75, sw * 0.5), 0, Math.PI * 2);
+    ctx.fill();
+
+    let drawnCount = 1;
+    let prevMidX = startX * vw;
+    let prevMidY = startY * vh;
+    let clearedDot = false;
+    let drawRaf = null;
+    let lastClientX = startX;
+    let lastClientY = startY;
     let shiftLocked = Boolean(startEvent.shiftKey && isHighlighter);
+
+    const flushPreview = () => {
+      drawRaf = null;
+      const pts = stabilizer.points;
+      const len = pts.length;
+      if (len <= drawnCount) return;
+
+      if (!clearedDot) {
+        clearedDot = true;
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, pxW, pxH);
+        ctx.restore();
+      }
+
+      ctx.beginPath();
+      if (!useSmooth) {
+        ctx.moveTo(pts[drawnCount - 1].x * vw, pts[drawnCount - 1].y * vh);
+        for (let i = drawnCount; i < len; i++) {
+          ctx.lineTo(pts[i].x * vw, pts[i].y * vh);
+        }
+      } else {
+        ctx.moveTo(prevMidX, prevMidY);
+        for (let i = drawnCount; i < len; i++) {
+          const cx = pts[i - 1].x * vw;
+          const cy = pts[i - 1].y * vh;
+          const nx = pts[i].x * vw;
+          const ny = pts[i].y * vh;
+          const mx = (cx + nx) * 0.5;
+          const my = (cy + ny) * 0.5;
+          ctx.quadraticCurveTo(cx, cy, mx, my);
+          prevMidX = mx;
+          prevMidY = my;
+        }
+      }
+      ctx.stroke();
+      drawnCount = len;
+    };
 
     const sampleEvent = (ev) => {
       const px = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
       const pyRaw = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
       if (isHighlighter && ev.shiftKey) shiftLocked = true;
       const py = shiftLocked ? startY : pyRaw;
-      lastClientPt = { x: px, y: py };
-      return stabilizer.push(lastClientPt);
+      lastClientX = px;
+      lastClientY = py;
+      return stabilizer.push({ x: px, y: py });
     };
 
     const onMove = (ev) => {
-      const events = typeof ev.getCoalescedEvents === 'function' ? ev.getCoalescedEvents() : [ev];
+      const events = typeof ev.getCoalescedEvents === 'function' ? ev.getCoalescedEvents() : null;
       let dirty = false;
-      for (const cev of (events.length ? events : [ev])) {
-        if (sampleEvent(cev)) dirty = true;
+      if (events && events.length) {
+        for (let i = 0; i < events.length; i++) {
+          if (sampleEvent(events[i])) dirty = true;
+        }
+      } else if (sampleEvent(ev)) {
+        dirty = true;
       }
-      if (dirty && stabilizer.points.length >= 2) {
-        dotPreview.style.display = 'none';
-        const useSmooth = isHighlighter ? true : this.stabilizerEnabled;
-        pathPreview.setAttribute('d', buildSvgPathD(stabilizer.points, vw, vh, useSmooth));
+      if (dirty && !drawRaf) {
+        drawRaf = requestAnimationFrame(flushPreview);
       }
     };
 
@@ -966,17 +1401,22 @@ export class EditorOverlayManager {
       overlay.removeEventListener('pointerup', finish);
       overlay.removeEventListener('pointercancel', finish);
       try { overlay.releasePointerCapture(startEvent.pointerId); } catch {}
-      previewSvg.remove();
+      if (drawRaf) {
+        cancelAnimationFrame(drawRaf);
+        drawRaf = null;
+      }
+      this._releaseActiveCanvas();
 
       if (ev && typeof ev.clientX === 'number') {
         const px = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
         const pyRaw = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
-        lastClientPt = { x: px, y: shiftLocked ? startY : pyRaw };
+        lastClientX = px;
+        lastClientY = shiftLocked ? startY : pyRaw;
       }
 
-      const result = stabilizer.finish(lastClientPt);
+      const result = stabilizer.finish({ x: lastClientX, y: lastClientY });
       if (result.points.length >= 1) {
-        this.store.addAnnotation(pageId, {
+        const added = this.store.addAnnotation(pageId, {
           type: 'draw',
           isHighlighter,
           color: col,
@@ -986,7 +1426,10 @@ export class EditorOverlayManager {
           isDot: result.isDot,
           smoothed: result.smoothed,
         });
-        this.renderPage(pageId);
+        if (added) {
+          if (!state.gridDirty) state.grid.insert(added, vw, vh);
+          this._appendPaintVectorAnnotation(pageId, state, added);
+        }
       }
     };
 
@@ -995,49 +1438,136 @@ export class EditorOverlayManager {
     overlay.addEventListener('pointercancel', finish);
   }
 
-  _handleErase(startEvent, pageId, overlay, rect, startX, startY) {
+  // rAF-batched spatial-indexed Eraser with clipped dirty-rect repaints & single Undo transaction
+  _handleErase(startEvent, pageId, state, rect, startX, startY) {
+    const overlay = state.overlay;
+    state.active = true;
     overlay.setPointerCapture(startEvent.pointerId);
     const { vw, vh } = this._getPageDims(pageId);
     let prevPt = { x: startX, y: startY };
-    let didPushHistory = false;
+    const pendingPts = [{ x: startX, y: startY }];
+    let eraseRaf = null;
+    let txOpen = false;
 
-    const applySegment = (fromPt, toPt) => {
-      const current = this.store.getAnnotations(pageId);
-      if (!current.length) return;
-      const res = eraseStrokes(current, fromPt, toPt, this.eraserRadius, this.eraserMode, vw, vh);
-      if (res.changed) {
-        if (!didPushHistory) {
-          this.store.pushSnapshot();
-          didPushHistory = true;
-        }
-        this.store.replacePageAnnotations(pageId, res.annotations, false);
-        if (this.selection && this.selection.pageId === pageId) {
-          const alive = new Set(res.annotations.map((a) => a.id));
-          for (const id of [...this.selection.ids]) {
-            if (!alive.has(id)) this.selection.ids.delete(id);
+    const flushErase = () => {
+      eraseRaf = null;
+      if (!pendingPts.length) return;
+      const pts = pendingPts.splice(0, pendingPts.length);
+      let current = this.store.getAnnotations(pageId);
+      if (!current.length) {
+        prevPt = pts[pts.length - 1];
+        return;
+      }
+
+      // Compute normalized sweep bbox for 1 spatial grid query per frame
+      let minX = prevPt.x;
+      let maxX = prevPt.x;
+      let minY = prevPt.y;
+      let maxY = prevPt.y;
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+      }
+
+      const grid = this._ensureGrid(pageId, state, current);
+      const padX = (this.eraserRadius + 36) / vw;
+      const padY = (this.eraserRadius + 36) / vh;
+      const candidates = grid.queryRect(minX - padX, minY - padY, maxX + padX, maxY + padY);
+      if (!candidates.size) {
+        prevPt = pts[pts.length - 1];
+        return;
+      }
+
+      let anyChanged = false;
+      let anyVectorDirty = false;
+      let anyHlDirty = false;
+      let anyDomDirty = false;
+      let dMinX = Infinity;
+      let dMinY = Infinity;
+      let dMaxX = -Infinity;
+      let dMaxY = -Infinity;
+
+      for (let i = 0; i < pts.length; i++) {
+        const nextPt = pts[i];
+        const res = eraseStrokes(current, prevPt, nextPt, this.eraserRadius, this.eraserMode, vw, vh, candidates);
+        prevPt = nextPt;
+        if (res.changed) {
+          anyChanged = true;
+          if (res.vectorDirty) anyVectorDirty = true;
+          if (res.hlDirty) anyHlDirty = true;
+          if (res.domDirty) anyDomDirty = true;
+          if (res.dirtyBoundsPt) {
+            if (res.dirtyBoundsPt.minX < dMinX) dMinX = res.dirtyBoundsPt.minX;
+            if (res.dirtyBoundsPt.minY < dMinY) dMinY = res.dirtyBoundsPt.minY;
+            if (res.dirtyBoundsPt.maxX > dMaxX) dMaxX = res.dirtyBoundsPt.maxX;
+            if (res.dirtyBoundsPt.maxY > dMaxY) dMaxY = res.dirtyBoundsPt.maxY;
           }
-          if (!this.selection.ids.size) {
-            this.selection = null;
-            this.onSelectChange(null);
+          current = res.annotations;
+          if (Array.isArray(res.addedIds) && res.addedIds.length) {
+            for (let k = 0; k < res.addedIds.length; k++) candidates.add(res.addedIds[k]);
           }
         }
-        this.renderPage(pageId);
+      }
+
+      if (!anyChanged) return;
+
+      if (!txOpen) {
+        this.store.beginPageTransaction(pageId);
+        txOpen = true;
+      }
+      // Silent during continuous drag — 1 single commit happens on pointerup/pointercancel
+      this.store.replacePageAnnotations(pageId, current, false, true);
+      state.gridDirty = true;
+
+      let selChanged = false;
+      if (this.selection && this.selection.pageId === pageId) {
+        const alive = new Set(current.map((a) => a.id));
+        for (const id of [...this.selection.ids]) {
+          if (!alive.has(id)) {
+            this.selection.ids.delete(id);
+            selChanged = true;
+          }
+        }
+        if (!this.selection.ids.size) {
+          this.selection = null;
+          this.onSelectChange(null);
+          selChanged = true;
+        }
+      }
+
+      if (anyVectorDirty || anyHlDirty) {
+        const dirtyBounds = dMinX < dMaxX && dMinY < dMaxY
+          ? { minX: dMinX, minY: dMinY, maxX: dMaxX, maxY: dMaxY }
+          : null;
+        this._repaintVectorDirtyRect(pageId, state, current, dirtyBounds, {
+          vectorDirty: anyVectorDirty,
+          hlDirty: anyHlDirty,
+        });
+      }
+      if (anyDomDirty || selChanged) {
+        this._renderDomLayer(pageId, state, current);
       }
     };
 
-    this._updateEraserCursor(startEvent, pageId, overlay);
-    applySegment(prevPt, prevPt);
+    if (!this._useHwEraserCursor) this._moveFallbackEraserCursor(startEvent);
+    flushErase();
 
     const onMove = (ev) => {
-      this._updateEraserCursor(ev, pageId, overlay);
-      const events = typeof ev.getCoalescedEvents === 'function' ? ev.getCoalescedEvents() : [ev];
-      for (const cev of (events.length ? events : [ev])) {
-        const nextPt = {
+      if (!this._useHwEraserCursor) this._moveFallbackEraserCursor(ev);
+      const events = typeof ev.getCoalescedEvents === 'function' ? ev.getCoalescedEvents() : null;
+      const list = events && events.length ? events : [ev];
+      for (let i = 0; i < list.length; i++) {
+        const cev = list[i];
+        pendingPts.push({
           x: Math.max(0, Math.min(1, (cev.clientX - rect.left) / rect.width)),
           y: Math.max(0, Math.min(1, (cev.clientY - rect.top) / rect.height)),
-        };
-        applySegment(prevPt, nextPt);
-        prevPt = nextPt;
+        });
+      }
+      if (!eraseRaf) {
+        eraseRaf = requestAnimationFrame(flushErase);
       }
     };
 
@@ -1046,6 +1576,15 @@ export class EditorOverlayManager {
       overlay.removeEventListener('pointerup', finish);
       overlay.removeEventListener('pointercancel', finish);
       try { overlay.releasePointerCapture(startEvent.pointerId); } catch {}
+      if (eraseRaf) {
+        cancelAnimationFrame(eraseRaf);
+        eraseRaf = null;
+      }
+      flushErase();
+      if (txOpen) {
+        this.store.commitPageTransaction(pageId);
+      }
+      if (overlay.dataset.hwEraser) delete overlay.dataset.hwEraser;
       if (this.tool !== 'eraser') {
         this._hideEraserCursor();
       }
@@ -1057,7 +1596,9 @@ export class EditorOverlayManager {
   }
 
   // Live true-shape SVG preview (renders real <ellipse>, <line>, <arrow>, <rect>, etc. while dragging!)
-  _handleDragBox(startEvent, pageId, overlay, rect, startX, startY, tool) {
+  _handleDragBox(startEvent, pageId, state, rect, startX, startY, tool) {
+    const overlay = state.overlay;
+    state.active = true;
     overlay.setPointerCapture(startEvent.pointerId);
     const { vw, vh } = this._getPageDims(pageId);
     const sw = Math.max(1, Number(this.strokeWidth) || 2.2);
@@ -1204,17 +1745,18 @@ export class EditorOverlayManager {
       const { x, y, w, h, ex, ey } = lastGeom;
       if (w < 0.008 && h < 0.008) return;
 
+      let added = null;
       if (tool === 'highlight' || tool === 'underline' || tool === 'strikeout') {
-        this.store.addAnnotation(pageId, {
+        added = this.store.addAnnotation(pageId, {
           type: tool,
           color: this.color,
           opacity: tool === 'highlight' ? 0.35 : 1,
           rects: [{ x, y, w, h }],
         });
       } else if (tool === 'redact') {
-        this.store.addAnnotation(pageId, { type: 'redact', x, y, w, h, color: '#000000' });
+        added = this.store.addAnnotation(pageId, { type: 'redact', x, y, w, h, color: '#000000' });
       } else {
-        this.store.addAnnotation(pageId, {
+        added = this.store.addAnnotation(pageId, {
           type: 'shape',
           shape: tool,
           x,
@@ -1229,7 +1771,14 @@ export class EditorOverlayManager {
           strokeWidth: sw,
         });
       }
-      this.renderPage(pageId);
+      if (added) {
+        if (!state.gridDirty) state.grid.insert(added, vw, vh);
+        if (isCanvasVectorAnnotation(added)) {
+          this._appendPaintVectorAnnotation(pageId, state, added);
+        } else {
+          this._renderDomLayer(pageId, state);
+        }
+      }
     };
 
     overlay.addEventListener('pointermove', onMove);
@@ -1366,6 +1915,7 @@ export class EditorOverlayManager {
     });
   }
 
+  // Lazy window listeners: attached ONLY while actively hand-panning (zero idle pointermove overhead!)
   _initHandPan() {
     this.scrollContainer.addEventListener('pointerdown', (e) => {
       if (this.tool !== 'hand' || e.button !== 0) return;
@@ -1376,18 +1926,22 @@ export class EditorOverlayManager {
         top: this.scrollContainer.scrollTop,
       };
       this.scrollContainer.classList.add('panning');
-    });
 
-    window.addEventListener('pointermove', (e) => {
-      if (!this._handPan) return;
-      this.scrollContainer.scrollLeft = this._handPan.left - (e.clientX - this._handPan.x);
-      this.scrollContainer.scrollTop = this._handPan.top - (e.clientY - this._handPan.y);
-    });
-
-    window.addEventListener('pointerup', () => {
-      if (!this._handPan) return;
-      this._handPan = null;
-      this.scrollContainer.classList.remove('panning');
+      const onMove = (ev) => {
+        if (!this._handPan) return;
+        this.scrollContainer.scrollLeft = this._handPan.left - (ev.clientX - this._handPan.x);
+        this.scrollContainer.scrollTop = this._handPan.top - (ev.clientY - this._handPan.y);
+      };
+      const onEnd = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onEnd);
+        window.removeEventListener('pointercancel', onEnd);
+        this._handPan = null;
+        this.scrollContainer.classList.remove('panning');
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onEnd);
+      window.addEventListener('pointercancel', onEnd);
     });
   }
 
@@ -1437,7 +1991,7 @@ export class EditorOverlayManager {
       const r = range.getBoundingClientRect();
       if (r.width < 2 || r.height < 2) return;
       popup.style.left = `${Math.max(12, Math.min(window.innerWidth - 220, r.left + r.width * 0.5 - 100))}px`;
-      popup.style.top = `${Math.max(12, r.top - 42)}px`;
+      popup.style.top = `${Math.max(12, Math.min(window.innerHeight - 50, r.top - 42))}px`;
       popup.classList.remove('hidden');
     });
   }
@@ -1458,17 +2012,19 @@ export class EditorOverlayManager {
     const clientRects = [...range.getClientRects()].filter((r) => r.width > 1 && r.height > 1);
     if (!clientRects.length) return;
 
+    // Cache page slot rects once (zero O(R*P) repeated getBoundingClientRect calls)
+    const slotRects = [...document.querySelectorAll('.pdf-page-slot')].map((el) => ({
+      pageId: el.dataset.pageId,
+      sr: el.getBoundingClientRect(),
+    }));
+
     const byPage = new Map();
     for (const r of clientRects) {
       const midX = r.left + r.width * 0.5;
       const midY = r.top + r.height * 0.5;
-      const slot = [...document.querySelectorAll('.pdf-page-slot')].find((el) => {
-        const sr = el.getBoundingClientRect();
-        return midX >= sr.left && midX <= sr.right && midY >= sr.top && midY <= sr.bottom;
-      });
-      if (!slot) continue;
-      const pageId = slot.dataset.pageId;
-      const sr = slot.getBoundingClientRect();
+      const match = slotRects.find(({ sr }) => midX >= sr.left && midX <= sr.right && midY >= sr.top && midY <= sr.bottom);
+      if (!match) continue;
+      const { pageId, sr } = match;
       const norm = {
         x: Math.max(0, (r.left - sr.left) / sr.width),
         y: Math.max(0, (r.top - sr.top) / sr.height),
@@ -1480,13 +2036,20 @@ export class EditorOverlayManager {
     }
 
     for (const [pageId, rects] of byPage) {
-      this.store.addAnnotation(pageId, {
+      const added = this.store.addAnnotation(pageId, {
         type,
         color,
         opacity: type === 'highlight' ? 0.35 : 1,
         rects,
       });
-      this.renderPage(pageId);
+      const st = this.pages.get(pageId);
+      if (added && st) {
+        const { vw, vh } = this._getPageDims(pageId);
+        if (!st.gridDirty) st.grid.insert(added, vw, vh);
+        this._appendPaintVectorAnnotation(pageId, st, added);
+      } else {
+        this.renderPage(pageId);
+      }
     }
     sel.removeAllRanges();
   }

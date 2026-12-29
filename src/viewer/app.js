@@ -48,6 +48,7 @@ class AlasPdfViewerApp {
     this.lang = 'en';
     this.theme = 'dark';
     this.paperInvert = false;
+    this.lowEndMode = false;
     this.stabilizerEnabled = true;
     this.stabilizerStrength = 'very_low';
     this.strokeWidth = 2.5;
@@ -60,7 +61,12 @@ class AlasPdfViewerApp {
     this.sourceUrl = '';
     this.fileName = 'document.pdf';
     this.fileHandle = null;
-    this.rawBytes = null;
+    this.rawByteLength = 0;
+
+    this._thumbObserver = null;
+    this._thumbsDirty = false;
+    this._commentsDirty = false;
+    this._commentsTimer = null;
 
     this.store = new AnnotationStore();
     this.scrollContainer = document.getElementById('pdf-scroll-container');
@@ -79,7 +85,12 @@ class AlasPdfViewerApp {
       store: this.store,
       onPageChange: (cur, total) => this._onPageChange(cur, total),
       onSlotReady: (pageId, overlayEl) => this.overlay.registerSlot(pageId, overlayEl),
+      onPageVisible: (pageId) => this.overlay.ensurePageRendered(pageId),
+      onPageEvict: (pageId) => this.overlay.evictPageCanvas(pageId),
+      onScaleChange: (scale) => this.overlay.setScale(scale),
+      onZoomCommit: (scale) => this.overlay.onZoomCommit(scale),
       onRenderError: (err) => this.toast(err?.message || getStrings(this.lang).toasts.renderError, 'err'),
+      lowEndMode: this.lowEndMode,
     });
 
     this.finder = new FindController({
@@ -119,17 +130,23 @@ class AlasPdfViewerApp {
       },
     });
 
-    this.store.onChange((reason) => {
+    this.store.onChange((reason, meta) => {
       document.getElementById('dirty-dot').classList.toggle('hidden', !this.store.isDirty);
       document.getElementById('btn-undo').disabled = !this.store.canUndo();
       document.getElementById('btn-redo').disabled = !this.store.canRedo();
       if (reason === 'undo' || reason === 'redo') {
         this.overlay.clearSelection();
-        this.overlay.clearSlots();
-        this.renderer.rebuildSlots();
-        this._renderThumbnails();
+        if (meta?.scope === 'annotation' && meta.pageId) {
+          this.overlay.renderPage(meta.pageId);
+        } else if (meta?.scope === 'metadata') {
+          this._populateProperties();
+        } else {
+          this.overlay.clearSlots();
+          this.renderer.rebuildSlots();
+          this._renderThumbnails();
+        }
       }
-      this._renderCommentsPanel();
+      this._markCommentsDirty();
     });
   }
 
@@ -138,6 +155,7 @@ class AlasPdfViewerApp {
       theme: 'dark',
       lang: 'en',
       paperInvert: false,
+      lowEndMode: false,
       stabilizerEnabled: true,
       stabilizerStrength: 'very_low',
       stabilizerPrefVersion: 0,
@@ -152,6 +170,7 @@ class AlasPdfViewerApp {
     this.theme = stored.theme || 'dark';
     this.lang = stored.lang || 'en';
     this.paperInvert = Boolean(stored.paperInvert);
+    this.lowEndMode = Boolean(stored.lowEndMode);
     this.stabilizerEnabled = stored.stabilizerEnabled !== false;
     // Upgrade legacy default ('medium') once to new 'very_low' default so Persian handwriting teeth stay crisp
     if (stored.stabilizerPrefVersion < STAB_PREF_VERSION) {
@@ -169,7 +188,7 @@ class AlasPdfViewerApp {
     this.highlightOpacity = Math.max(0.1, Math.min(0.85, Number(stored.highlightOpacity) || 0.35));
     this.highlightWidth = Math.max(6, Math.min(40, Number(stored.highlightWidth) || 16));
     this.eraserMode = stored.eraserMode === 'stroke' ? 'stroke' : 'partial';
-    this.eraserSize = Number(stored.eraserSize) || 16;
+    this.eraserSize = Math.max(1, Math.min(60, Number(stored.eraserSize) || 16));
 
     this.overlay.setColor(this.drawColor);
     this.overlay.setStrokeWidth(this.strokeWidth);
@@ -180,6 +199,7 @@ class AlasPdfViewerApp {
     this.overlay.setEraserMode(this.eraserMode);
     this.overlay.setEraserRadius(this.eraserSize);
 
+    this._applyPerformanceMode();
     this._applyThemeAndLang();
     this._syncInkControls();
     this._bindUI();
@@ -202,6 +222,10 @@ class AlasPdfViewerApp {
           this.paperInvert = Boolean(changes.paperInvert.newValue);
           updated = true;
         }
+        if (changes.lowEndMode && Boolean(changes.lowEndMode.newValue) !== this.lowEndMode) {
+          this.lowEndMode = Boolean(changes.lowEndMode.newValue);
+          this._applyPerformanceMode();
+        }
         if (updated) this._applyThemeAndLang();
       });
     }
@@ -214,6 +238,21 @@ class AlasPdfViewerApp {
       if (!this.fileName.toLowerCase().endsWith('.pdf')) this.fileName += '.pdf';
       await this._loadFromUrl(fileUrl);
     }
+  }
+
+  _applyPerformanceMode() {
+    if (this.lowEndMode) {
+      document.documentElement.dataset.perf = 'low';
+    } else {
+      delete document.documentElement.dataset.perf;
+    }
+    const btn = document.getElementById('btn-low-end');
+    if (btn) {
+      btn.classList.toggle('active', this.lowEndMode);
+      btn.setAttribute('aria-pressed', String(this.lowEndMode));
+    }
+    this.renderer.setLowEndMode(this.lowEndMode);
+    this.overlay.setLowEndMode(this.lowEndMode);
   }
 
   _applyThemeAndLang() {
@@ -235,6 +274,7 @@ class AlasPdfViewerApp {
     document.getElementById('lang-switch').setAttribute('aria-label', tr.langSwitchAria);
 
     document.getElementById('standalone-pill').textContent = tr.standaloneBadge;
+    document.getElementById('lbl-low-end').textContent = tr.lowEndLabel;
     document.getElementById('btn-fit-width').textContent = tr.fitWidth;
     document.getElementById('btn-fit-page').textContent = tr.fitPage;
     document.getElementById('btn-save').textContent = tr.save;
@@ -325,6 +365,7 @@ class AlasPdfViewerApp {
       'btn-zoom-out': tips.zoomOut,
       'btn-zoom-in': tips.zoomIn,
       'btn-find': tips.find,
+      'btn-low-end': tips.lowEnd,
       'btn-invert': tips.invert,
       'btn-theme': tips.theme,
       'btn-print': tips.print,
@@ -361,7 +402,7 @@ class AlasPdfViewerApp {
     });
 
     this.overlay.updateLabels();
-    this._renderCommentsPanel();
+    this._markCommentsDirty();
     if (this.store.pages.length) this._populateProperties();
   }
 
@@ -391,7 +432,8 @@ class AlasPdfViewerApp {
   async loadBytes(bytes, name = this.fileName, password = undefined, { fileHandle = null } = {}) {
     this._setLoading(true);
     document.getElementById('error-banner').classList.add('hidden');
-    this.rawBytes = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+    const incoming = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    this.rawByteLength = incoming.byteLength;
     this.fileName = name;
     this.fileHandle = fileHandle || null;
     document.getElementById('file-name').textContent = name;
@@ -403,7 +445,7 @@ class AlasPdfViewerApp {
 
       // If this PDF was saved by AlasPDF in editable mode, strip the visual overlay stream
       // so PDF.js renders the clean original pages and live annotations load back into AnnotationStore.
-      const extracted = await extractEditableStateFromPdf(this.rawBytes);
+      const extracted = await extractEditableStateFromPdf(incoming);
       const baseBytes = extracted.cleanBytes;
 
       await this.renderer.openBuffer(baseBytes, {
@@ -435,7 +477,7 @@ class AlasPdfViewerApp {
       this._populateProperties();
       this._renderThumbnails();
       this._renderBookmarks();
-      this._renderCommentsPanel();
+      this._markCommentsDirty();
     } catch (err) {
       this.toast(`${getStrings(this.lang).loadError}: ${err.message}`, 'err');
     } finally {
@@ -626,6 +668,7 @@ class AlasPdfViewerApp {
     hlGroup.classList.toggle('hidden', !isHl);
     eraserGroup.classList.toggle('hidden', !isEraser);
     document.getElementById('tool-color').value = isHl ? this.highlightColor : this.drawColor;
+    this.renderer.setSuspendTextLayer(tool !== 'select');
   }
 
   _syncInkControls() {
@@ -672,7 +715,26 @@ class AlasPdfViewerApp {
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', String(active));
     });
-    document.getElementById('eraser-size').value = String(this.eraserSize);
+
+    // Sync fine-grained eraser size slider & preset dropdown
+    document.getElementById('eraser-size-slider').value = String(this.eraserSize);
+    document.getElementById('eraser-size-val').textContent = `${this.eraserSize.toFixed(1)}pt`;
+    const eraserSel = document.getElementById('eraser-size');
+    const prevCustomEraser = eraserSel.querySelector('option[data-custom-eraser="true"]');
+    const matchingEraserOpt = [...eraserSel.options].find(
+      (o) => o.dataset.customEraser !== 'true' && Math.abs(Number(o.value) - this.eraserSize) < 0.05
+    );
+    if (matchingEraserOpt) {
+      if (prevCustomEraser) prevCustomEraser.remove();
+      eraserSel.value = matchingEraserOpt.value;
+    } else {
+      const opt = prevCustomEraser || document.createElement('option');
+      opt.dataset.customEraser = 'true';
+      opt.value = this.eraserSize.toFixed(1);
+      opt.textContent = `${this.eraserSize.toFixed(1)}pt`;
+      if (!prevCustomEraser) eraserSel.appendChild(opt);
+      eraserSel.value = opt.value;
+    }
 
     document.querySelectorAll('#ink-swatches .ink-swatch').forEach((sw) => {
       sw.classList.toggle('active', sw.dataset.inkColor.toLowerCase() === this.drawColor.toLowerCase());
@@ -706,10 +768,12 @@ class AlasPdfViewerApp {
 
     // Sidebars
     document.getElementById('btn-toggle-left').addEventListener('click', () => {
-      document.getElementById('left-sidebar').classList.toggle('collapsed');
+      const collapsed = document.getElementById('left-sidebar').classList.toggle('collapsed');
+      if (!collapsed && this._thumbsDirty) this._renderThumbnails();
     });
     document.getElementById('btn-toggle-right').addEventListener('click', () => {
-      document.getElementById('right-sidebar').classList.toggle('collapsed');
+      const collapsed = document.getElementById('right-sidebar').classList.toggle('collapsed');
+      if (!collapsed && this._commentsDirty && this._isCommentsVisible()) this._renderCommentsPanel();
     });
 
     document.querySelectorAll('[data-left-tab]').forEach((btn) => {
@@ -719,6 +783,7 @@ class AlasPdfViewerApp {
         ['thumbs', 'bookmarks', 'preflight'].forEach((id) => {
           document.getElementById(`lpane-${id}`).classList.toggle('hidden', id !== tab);
         });
+        if (tab === 'thumbs' && this._thumbsDirty) this._renderThumbnails();
       });
     });
 
@@ -729,6 +794,7 @@ class AlasPdfViewerApp {
         ['pro', 'comments', 'props'].forEach((id) => {
           document.getElementById(`rpane-${id}`).classList.toggle('hidden', id !== tab);
         });
+        if (tab === 'comments' && this._commentsDirty) this._renderCommentsPanel();
       });
     });
 
@@ -766,6 +832,13 @@ class AlasPdfViewerApp {
     }, { passive: false });
 
     // Topbar toggles & actions
+    document.getElementById('btn-low-end').addEventListener('click', async () => {
+      this.lowEndMode = !this.lowEndMode;
+      await chrome.storage.local.set({ lowEndMode: this.lowEndMode });
+      this._applyPerformanceMode();
+      const tr = getStrings(this.lang);
+      this.toast(this.lowEndMode ? tr.lowEndOnToast : tr.lowEndOffToast, 'ok');
+    });
     document.getElementById('btn-theme').addEventListener('click', async () => {
       this.theme = this.theme === 'dark' ? 'light' : 'dark';
       await chrome.storage.local.set({ theme: this.theme });
@@ -907,8 +980,17 @@ class AlasPdfViewerApp {
     });
 
     document.getElementById('eraser-size').addEventListener('change', async (e) => {
-      this.eraserSize = Number(e.target.value) || 16;
+      this.eraserSize = Math.max(1, Math.min(60, Number(e.target.value) || 16));
       this.overlay.setEraserRadius(this.eraserSize);
+      await chrome.storage.local.set({ eraserSize: this.eraserSize });
+      this._syncInkControls();
+    });
+    document.getElementById('eraser-size-slider').addEventListener('input', (e) => {
+      this.eraserSize = Math.max(1, Math.min(60, Number(e.target.value) || 16));
+      this.overlay.setEraserRadius(this.eraserSize);
+      this._syncInkControls();
+    });
+    document.getElementById('eraser-size-slider').addEventListener('change', async () => {
       await chrome.storage.local.set({ eraserSize: this.eraserSize });
     });
 
@@ -939,6 +1021,7 @@ class AlasPdfViewerApp {
     const findInput = document.getElementById('find-input');
     const openFind = () => {
       findBar.classList.remove('hidden');
+      this.renderer.ensureVisibleTextLayers(false);
       findInput.focus();
       findInput.select();
     };
@@ -1205,8 +1288,9 @@ class AlasPdfViewerApp {
       } else if (e.key === '[' || e.key === ']') {
         const step = e.key === ']' ? 1 : -1;
         if (this.overlay.tool === 'eraser') {
-          const sizes = [8, 16, 28, 44];
-          const curIdx = Math.max(0, sizes.indexOf(this.eraserSize));
+          const sizes = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 44, 60];
+          let curIdx = sizes.findIndex((s) => s >= this.eraserSize - 0.1);
+          if (curIdx < 0) curIdx = sizes.length - 1;
           this.eraserSize = sizes[Math.max(0, Math.min(sizes.length - 1, curIdx + step))];
           this.overlay.setEraserRadius(this.eraserSize);
           this._syncInkControls();
@@ -1350,6 +1434,7 @@ class AlasPdfViewerApp {
       { label: tr.ink.cmdEraserPartial, kbd: 'E', run: () => { this.eraserMode = 'partial'; this.overlay.setEraserMode('partial'); this.overlay.setTool('eraser'); this._syncToolButtons('eraser'); this._syncInkControls(); } },
       { label: tr.ink.cmdEraserStroke, kbd: 'E', run: () => { this.eraserMode = 'stroke'; this.overlay.setEraserMode('stroke'); this.overlay.setTool('eraser'); this._syncToolButtons('eraser'); this._syncInkControls(); } },
       { label: tr.ink.cmdToggleStabilizer, kbd: '', run: () => document.getElementById('btn-stabilizer-toggle').click() },
+      { label: tr.ink.cmdToggleLowEnd, kbd: '', run: () => document.getElementById('btn-low-end').click() },
       { label: tr.tools.signature, kbd: '', run: () => this.signatureModal.open() },
       { label: tr.tools.find, kbd: 'Ctrl+F', run: () => document.getElementById('btn-find').click() },
       { label: tr.proCompress, kbd: '', run: () => document.getElementById('btn-pro-compress').click() },
@@ -1409,8 +1494,23 @@ class AlasPdfViewerApp {
     });
   }
 
+  _isThumbsVisible() {
+    const left = document.getElementById('left-sidebar');
+    const pane = document.getElementById('lpane-thumbs');
+    return Boolean(left && pane && !left.classList.contains('collapsed') && !pane.classList.contains('hidden'));
+  }
+
   _renderThumbnails() {
+    if (this._thumbObserver) {
+      this._thumbObserver.disconnect();
+      this._thumbObserver = null;
+    }
     const container = document.getElementById('lpane-thumbs');
+    if (!this._isThumbsVisible()) {
+      this._thumbsDirty = true;
+      return;
+    }
+    this._thumbsDirty = false;
     container.textContent = '';
     const io = new IntersectionObserver(
       (entries) => {
@@ -1423,9 +1523,11 @@ class AlasPdfViewerApp {
           if (page && canvas) this.renderer.renderThumbnailToCanvas(page, canvas, 136).catch(() => {});
         }
       },
-      { root: container.parentElement, rootMargin: '250px' }
+      { root: container.parentElement, rootMargin: this.lowEndMode ? '80px' : '250px' }
     );
+    this._thumbObserver = io;
 
+    const frag = document.createDocumentFragment();
     this.store.pages.forEach((page, idx) => {
       const item = document.createElement('div');
       item.className = `thumb-item${idx + 1 === this.renderer.currentPage ? ' active' : ''}`;
@@ -1439,9 +1541,10 @@ class AlasPdfViewerApp {
       lbl.textContent = String(idx + 1);
       item.append(canvas, lbl);
       item.addEventListener('click', () => this.renderer.jumpToPage(idx + 1));
-      container.appendChild(item);
+      frag.appendChild(item);
       io.observe(item);
     });
+    container.appendChild(frag);
   }
 
   async _renderBookmarks() {
@@ -1473,7 +1576,25 @@ class AlasPdfViewerApp {
     walk(outline, 0);
   }
 
+  _isCommentsVisible() {
+    const right = document.getElementById('right-sidebar');
+    const pane = document.getElementById('rpane-comments');
+    return Boolean(right && pane && !right.classList.contains('collapsed') && !pane.classList.contains('hidden'));
+  }
+
+  _markCommentsDirty() {
+    this._commentsDirty = true;
+    if (!this._isCommentsVisible()) return;
+    clearTimeout(this._commentsTimer);
+    this._commentsTimer = setTimeout(() => {
+      if (this._commentsDirty && this._isCommentsVisible()) {
+        this._renderCommentsPanel();
+      }
+    }, 100);
+  }
+
   _renderCommentsPanel() {
+    this._commentsDirty = false;
     const container = document.getElementById('rpane-comments');
     const tr = getStrings(this.lang);
     container.textContent = '';
@@ -1486,7 +1607,19 @@ class AlasPdfViewerApp {
       return;
     }
 
-    for (const { pageId, pageNumber, annotation } of all) {
+    const frag = document.createDocumentFragment();
+    const inkByPage = new Map();
+
+    for (const entry of all) {
+      const { pageId, pageNumber, annotation } = entry;
+      // Aggregate freehand pen/highlighter strokes per page (prevents 2,000+ DOM cards on dense ink pages!)
+      if (annotation.type === 'draw') {
+        const cur = inkByPage.get(pageId);
+        if (cur) cur.count += 1;
+        else inkByPage.set(pageId, { pageId, pageNumber, count: 1 });
+        continue;
+      }
+
       const card = document.createElement('div');
       card.className = 'comment-card';
       const meta = document.createElement('div');
@@ -1521,8 +1654,37 @@ class AlasPdfViewerApp {
 
       card.append(meta, body, actions);
       card.addEventListener('click', () => this.renderer.jumpToPage(pageNumber));
-      container.appendChild(card);
+      frag.appendChild(card);
     }
+
+    for (const { pageId, pageNumber, count } of inkByPage.values()) {
+      const card = document.createElement('div');
+      card.className = 'comment-card';
+      const meta = document.createElement('div');
+      meta.className = 'comment-meta';
+      meta.textContent = `${tr.tools.draw} · ${tr.commentPage(pageNumber)}`;
+      const body = document.createElement('div');
+      body.className = 'comment-text';
+      body.textContent = tr.ink.inkSummaryCard(count);
+      const actions = document.createElement('div');
+      actions.className = 'comment-actions';
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn-danger';
+      delBtn.textContent = tr.clear;
+      delBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const remaining = this.store.getAnnotations(pageId).filter((a) => a.type !== 'draw');
+        this.store.replacePageAnnotations(pageId, remaining, true);
+        this.overlay.renderPage(pageId);
+      });
+      actions.append(delBtn);
+      card.append(meta, body, actions);
+      card.addEventListener('click', () => this.renderer.jumpToPage(pageNumber));
+      frag.appendChild(card);
+    }
+
+    container.appendChild(frag);
   }
 
   _populateProperties() {
@@ -1531,7 +1693,7 @@ class AlasPdfViewerApp {
     document.getElementById('prop-subject').value = this.store.metadata.subject || '';
     document.getElementById('prop-keywords').value = this.store.metadata.keywords || '';
     const tr = getStrings(this.lang);
-    document.getElementById('prop-stats').textContent = `${tr.propsPages}: ${this.store.pages.length} · ${tr.propsSize}: ${fmtBytes(this.rawBytes?.length || 0)}`;
+    document.getElementById('prop-stats').textContent = `${tr.propsPages}: ${this.store.pages.length} · ${tr.propsSize}: ${fmtBytes(this.rawByteLength || 0)}`;
   }
 
   _onPageChange(cur, total) {

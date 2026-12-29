@@ -25,6 +25,8 @@ import {
   translateAnnotation,
   scaleAnnotationInGroup,
   computeGroupBounds,
+  PageSpatialGrid,
+  hitTestVectorAnnotationAt,
 } from '../src/viewer/inkEngine.js';
 import {
   buildDocxBytes,
@@ -286,6 +288,16 @@ test('Built dist/ bundle is 100% standalone, rebranded to AlasPDF, and CSP-compl
   assert.match(viewerHtml, /id="highlight-subcontrols"/i, 'Missing freehand highlighter controls');
   assert.match(viewerHtml, /id="hl-opacity"/i, 'Missing highlighter opacity slider');
   assert.match(viewerHtml, /id="hl-width"/i, 'Missing highlighter width selector');
+
+  // Verify fine-grained Eraser slider (down to 1pt), hardware OS eraser cursor CSS, and Low-End Mode toggle
+  assert.match(viewerHtml, /id="eraser-size-slider"[^>]*min="1"/i, 'Missing fine-grained eraser slider starting at 1pt');
+  assert.match(viewerHtml, /id="eraser-size-val"/i, 'Missing eraser size numeric readout');
+  const eraserOptCount = (viewerHtml.match(/<select id="eraser-size"[\s\S]*?<\/select>/i)?.[0].match(/<option\b/g) || []).length;
+  assert.ok(eraserOptCount >= 10, `Expected >= 10 fine-grained eraser presets, got ${eraserOptCount}`);
+  assert.match(viewerHtml, /id="btn-low-end"/i, 'Missing Low-End Mode toggle in viewer topbar');
+  assert.match(popupHtml, /id="low-end-toggle"/i, 'Missing Low-End Mode toggle in popup');
+  assert.match(viewerCss, /cursor:\s*var\(--eraser-cursor/, 'Eraser must use zero-latency hardware SVG cursor CSS variable');
+  assert.match(viewerCss, /\[data-perf="low"\]/, 'viewer.css must define [data-perf="low"] Low-End Mode overrides');
 });
 
 test('Freehand vector Highlighter: saves with custom opacity & Multiply blend mode and supports Eraser', async () => {
@@ -768,4 +780,97 @@ test('Standalone Browser Pro Tools: DOCX, MD, HTML, TXT, Summary, Watermark, Bat
   const audit = await runPreflightAudit(srcPdf);
   assert.ok(audit.score >= 0 && audit.score <= 100);
   assert.equal(audit.pageCount, 2);
+});
+
+test('High-Density Ink Performance & Pinpoint 1pt Eraser: 2,000 strokes O(1) Undo, Spatial Grid & Transaction', () => {
+  const vw = 595.28;
+  const vh = 841.89;
+  const store = new AnnotationStore(120);
+  store.loadDocument([{ isBlank: true, sourceDocIndex: -1, sourcePageIndex: -1, widthPt: vw, heightPt: vh }]);
+  const pid = store.pages[0].id;
+
+  // 1) Add 2,000 vector strokes (each 20 points) and assert O(1) delta undo stays blazing fast
+  const tAddStart = performance.now();
+  for (let i = 0; i < 2000; i++) {
+    const row = Math.floor(i / 40);
+    const col = i % 40;
+    const x0 = 0.03 + col * 0.023;
+    const y0 = 0.03 + row * 0.019;
+    const pts = [];
+    for (let k = 0; k < 20; k++) {
+      pts.push({ x: x0 + (k / 20) * 0.018, y: y0 + Math.sin(k * 0.7) * 0.004 });
+    }
+    store.addAnnotation(pid, {
+      type: 'draw',
+      color: '#1473e6',
+      strokeWidth: 1.8,
+      smoothed: true,
+      points: pts,
+    });
+  }
+  const addMs = performance.now() - tAddStart;
+  assert.equal(store.getAnnotations(pid).length, 2000);
+  assert.ok(addMs < 1500, `Adding 2,000 strokes with O(1) delta undo took too long: ${addMs.toFixed(1)}ms`);
+
+  // Verify scoped Undo/Redo metadata returns { scope: 'annotation', pageId }
+  let lastUndoMeta = null;
+  const unsub = store.onChange((reason, meta) => {
+    if (reason === 'undo') lastUndoMeta = meta;
+  });
+  assert.equal(store.undo(), true);
+  assert.equal(store.getAnnotations(pid).length, 1999);
+  assert.deepEqual(lastUndoMeta, { scope: 'annotation', pageId: pid });
+  assert.equal(store.redo(), true);
+  assert.equal(store.getAnnotations(pid).length, 2000);
+  unsub();
+
+  // 2) Spatial grid query + hitTestVectorAnnotationAt + candidate-scoped erase across 2,000 strokes
+  const grid = new PageSpatialGrid(16, 16);
+  const anns = store.getAnnotations(pid);
+  grid.rebuild(anns, vw, vh);
+
+  const hitCand = grid.queryRect(0.03, 0.02, 0.06, 0.05);
+  assert.ok(hitCand.size > 0 && hitCand.size < 40, `Expected narrow spatial bucket, got ${hitCand.size}`);
+  const hitAnn = hitTestVectorAnnotationAt(anns, 0.039, 0.03, vw, vh, hitCand);
+  assert.ok(hitAnn && hitAnn.type === 'draw');
+
+  // Pinpoint 1.0pt eraser cleanly splits a horizontal stroke with ~1pt gap (no artificial 2pt floor!)
+  const fineLine = {
+    id: 'fine-1',
+    type: 'draw',
+    color: '#111827',
+    strokeWidth: 0.8,
+    smoothed: false,
+    points: [{ x: 0.2, y: 0.5 }, { x: 0.8, y: 0.5 }],
+  };
+  const fineErase = eraseStrokes([fineLine], { x: 0.5, y: 0.498 }, { x: 0.5, y: 0.502 }, 1.0, 'partial', vw, vh);
+  assert.equal(fineErase.changed, true);
+  assert.equal(fineErase.annotations.length, 2, '1.0pt pinpoint eraser must split line into 2 pieces');
+  const leftEnd = fineErase.annotations[0].points[fineErase.annotations[0].points.length - 1].x * vw;
+  const rightStart = fineErase.annotations[1].points[0].x * vw;
+  const gapPt = rightStart - leftEnd;
+  assert.ok(gapPt >= 1.8 && gapPt <= 3.6, `Expected pinpoint ~2.7pt cut gap for 1pt radius + 0.8pt pen, got ${gapPt.toFixed(2)}pt`);
+  assert.ok(fineErase.dirtyBoundsPt && fineErase.vectorDirty === true);
+
+  // 3) Benchmark 50 spatial-indexed erase sweeps across 2,000 strokes + single page transaction Undo
+  store.beginPageTransaction(pid);
+  const tEraseStart = performance.now();
+  let cur = store.getAnnotations(pid);
+  for (let s = 0; s < 50; s++) {
+    const x = 0.1 + s * 0.015;
+    const cands = grid.queryRect(x - 0.02, 0.48, x + 0.03, 0.52);
+    const res = eraseStrokes(cur, { x, y: 0.5 }, { x: x + 0.01, y: 0.5 }, 8, 'partial', vw, vh, cands);
+    if (res.changed) {
+      cur = res.annotations;
+      store.replacePageAnnotations(pid, cur, false, true);
+      grid.rebuild(cur, vw, vh);
+    }
+  }
+  const eraseMs = performance.now() - tEraseStart;
+  store.commitPageTransaction(pid);
+  assert.ok(eraseMs < 1500, `50 erase sweeps on 2,000 strokes took too long: ${eraseMs.toFixed(1)}ms`);
+
+  // Single Undo restores all 2,000 strokes from the multi-frame erase gesture!
+  assert.equal(store.undo(), true);
+  assert.equal(store.getAnnotations(pid).length, 2000);
 });

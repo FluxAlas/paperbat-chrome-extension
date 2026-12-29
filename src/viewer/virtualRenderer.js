@@ -1,32 +1,104 @@
 // VirtualPageManager — zero-lag 60fps PDF.js Web Worker renderer with IntersectionObserver virtualization,
-// strict LRU canvas cache (max 7 pages), immediate off-screen task cancellation, and GPU-composited smooth zoom.
+// strict LRU canvas cache, concurrency-limited render queue, immediate off-screen task cancellation,
+// GPU-composited smooth zoom, and dedicated Low-End Device Mode for pre-2012 hardware.
 
 import * as pdfjsLib from 'pdfjs-dist';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL('pdf.worker.min.mjs');
 
-const MAX_CACHE_SIZE = 7;
-const MAX_CANVAS_SIDE = 4096;
-const SCROLL_DEBOUNCE_MS = 30;
-const ZOOM_SETTLE_MS = 120;
+export const PERF_PROFILES = {
+  standard: {
+    maxCacheSize: 7,
+    maxDpr: 2,
+    maxCanvasSide: 4096,
+    maxCanvasPixels: 12_000_000,
+    rootMargin: '800px 0px',
+    scrollDebounceMs: 30,
+    zoomSettleMs: 120,
+    maxConcurrentRenders: 2,
+    lazyTextLayer: false,
+    scrollBehavior: 'smooth',
+  },
+  low: {
+    maxCacheSize: 3,
+    maxDpr: 1,
+    maxCanvasSide: 1600,
+    maxCanvasPixels: 4_000_000,
+    rootMargin: '150px 0px',
+    scrollDebounceMs: 55,
+    zoomSettleMs: 260,
+    maxConcurrentRenders: 1,
+    lazyTextLayer: true,
+    scrollBehavior: 'auto',
+  },
+};
+
+async function readPageMetasBatched(pdfDoc, sourceDocIndex, batchSize = 16) {
+  const numPages = pdfDoc.numPages;
+  const pages = new Array(numPages);
+  for (let start = 1; start <= numPages; start += batchSize) {
+    const end = Math.min(numPages, start + batchSize - 1);
+    const chunk = [];
+    for (let i = start; i <= end; i++) {
+      chunk.push(
+        pdfDoc.getPage(i).then((page) => {
+          const vp = page.getViewport({ scale: 1 });
+          pages[i - 1] = {
+            sourceDocIndex,
+            sourcePageIndex: i - 1,
+            rotation: 0,
+            isBlank: false,
+            widthPt: vp.width,
+            heightPt: vp.height,
+          };
+        })
+      );
+    }
+    await Promise.all(chunk);
+  }
+  return pages;
+}
 
 export class VirtualPageManager {
-  constructor({ scrollContainer, pagesContainer, store, onPageChange, onSlotReady, onRenderError }) {
+  constructor({
+    scrollContainer,
+    pagesContainer,
+    store,
+    onPageChange,
+    onSlotReady,
+    onPageVisible,
+    onPageEvict,
+    onScaleChange,
+    onZoomCommit,
+    onRenderError,
+    lowEndMode = false,
+  }) {
     this.scrollContainer = scrollContainer;
     this.pagesContainer = pagesContainer;
     this.store = store;
     this.onPageChange = onPageChange || (() => {});
     this.onSlotReady = onSlotReady || (() => {});
+    this.onPageVisible = onPageVisible || (() => {});
+    this.onPageEvict = onPageEvict || (() => {});
+    this.onScaleChange = onScaleChange || (() => {});
+    this.onZoomCommit = onZoomCommit || (() => {});
     this.onRenderError = onRenderError || (() => {});
+
+    this.lowEndMode = Boolean(lowEndMode);
+    this.profile = this.lowEndMode ? PERF_PROFILES.low : PERF_PROFILES.standard;
+    this.suspendTextLayer = false;
 
     this.sourceDocs = []; // Array<PDFDocumentProxy>
     this.sourceBuffers = []; // Array<Uint8Array>
-    this.slots = new Map(); // pageId -> { el, canvas, textLayer, overlay, formLayer, widthPx, heightPx }
+    this.slots = new Map(); // pageId -> slot state
     this.visibleIds = new Set();
     this.lru = []; // pageId ordered oldest -> newest
     this.activeTasks = new Map(); // pageId -> RenderTask
+    this.inFlightPages = new Set(); // pageIds currently executing _renderPage
+    this.pendingQueue = []; // prioritized pageIds waiting for a concurrency slot
     this.renderQueueTimer = null;
     this.zoomSettleTimer = null;
+    this.textLayerIdleTimer = null;
     this.scrollRaf = null;
 
     this.scale = 1.0;
@@ -35,6 +107,39 @@ export class VirtualPageManager {
     this.observer = null;
     this._onScroll = this._handleScroll.bind(this);
     this.scrollContainer.addEventListener('scroll', this._onScroll, { passive: true });
+  }
+
+  setLowEndMode(enabled) {
+    const next = Boolean(enabled);
+    if (next === this.lowEndMode) return;
+    this.lowEndMode = next;
+    this.profile = next ? PERF_PROFILES.low : PERF_PROFILES.standard;
+    clearTimeout(this.textLayerIdleTimer);
+
+    // Rebuild IntersectionObserver with the new rootMargin without recreating page slots
+    if (this.slots.size > 0) {
+      this._createObserver();
+      for (const slot of this.slots.values()) {
+        this.observer.observe(slot.el);
+      }
+      // Trim excess cached pages immediately to reclaim GPU/RAM
+      this._trimLruToLimit();
+      // Re-render visible pages at the new DPR / pixel budget
+      for (const pageId of this.visibleIds) {
+        const slot = this.slots.get(pageId);
+        if (slot) slot.renderedScale = null;
+      }
+      this._scheduleVisibleRender(0);
+    }
+  }
+
+  setSuspendTextLayer(suspended) {
+    const next = Boolean(suspended);
+    if (next === this.suspendTextLayer) return;
+    this.suspendTextLayer = next;
+    if (!next && this.profile.lazyTextLayer) {
+      this._scheduleLazyTextLayer();
+    }
   }
 
   async openBuffer(bytes, { password, onPassword } = {}) {
@@ -58,19 +163,7 @@ export class VirtualPageManager {
     this.sourceDocs = [pdfDoc];
     this.sourceBuffers = [copy];
 
-    const pages = [];
-    for (let i = 1; i <= pdfDoc.numPages; i++) {
-      const page = await pdfDoc.getPage(i);
-      const vp = page.getViewport({ scale: 1 });
-      pages.push({
-        sourceDocIndex: 0,
-        sourcePageIndex: i - 1,
-        rotation: 0,
-        isBlank: false,
-        widthPt: vp.width,
-        heightPt: vp.height,
-      });
-    }
+    const pages = await readPageMetasBatched(pdfDoc, 0, 16);
 
     this.store.loadDocument(pages, {
       title: info.Title || '',
@@ -100,19 +193,7 @@ export class VirtualPageManager {
     this.sourceDocs.push(doc);
     this.sourceBuffers.push(copy);
 
-    const newPages = [];
-    for (let i = 1; i <= doc.numPages; i++) {
-      const page = await doc.getPage(i);
-      const vp = page.getViewport({ scale: 1 });
-      newPages.push({
-        sourceDocIndex: docIndex,
-        sourcePageIndex: i - 1,
-        rotation: 0,
-        isBlank: false,
-        widthPt: vp.width,
-        heightPt: vp.height,
-      });
-    }
+    const newPages = await readPageMetasBatched(doc, docIndex, 16);
     this.store.appendSourcePages(newPages);
     this.rebuildSlots();
     return newPages.length;
@@ -175,35 +256,45 @@ export class VirtualPageManager {
     const clamped = Math.max(0.3, Math.min(4.0, Number(newScale) || 1.0));
     if (Math.abs(clamped - this.scale) < 0.002 && !immediate) return;
 
-    const scrollRatio = this.scrollContainer.scrollHeight > 0
-      ? this.scrollContainer.scrollTop / this.scrollContainer.scrollHeight
-      : 0;
+    const oldScrollH = this.scrollContainer.scrollHeight;
+    const scrollRatio = oldScrollH > 0 ? this.scrollContainer.scrollTop / oldScrollH : 0;
 
     this.scale = clamped;
+    this.onScaleChange(this.scale);
 
-    // Instant GPU-composited visual scaling (zero lag during rapid wheel/button zoom)
+    // Instant GPU-composited visual scaling applied ONLY to visible pages (avoids 500 compositor layers!)
     const ratio = this.scale / (this.renderScale || 1);
-    for (const [pageId, slot] of this.slots) {
-      const page = this.store.getPage(pageId);
-      if (!page) continue;
+    const pages = this.store.pages;
+    let totalHeightEst = 80; // padding top+bottom
+    for (let i = 0; i < pages.length; i++) {
+      const page = pages[i];
+      const slot = this.slots.get(page.id);
+      if (!slot) continue;
       const { widthPt, heightPt } = this.store.getEffectiveDimensions(page);
       const cssW = Math.round(widthPt * (96 / 72) * this.scale);
       const cssH = Math.round(heightPt * (96 / 72) * this.scale);
       slot.el.style.width = `${cssW}px`;
       slot.el.style.height = `${cssH}px`;
-      slot.inner.style.transform = `scale(${ratio})`;
-      slot.inner.style.transformOrigin = '0 0';
+      slot.cssW = cssW;
+      slot.cssH = cssH;
+      totalHeightEst += cssH + 18;
+      if (this.visibleIds.has(page.id)) {
+        slot.inner.style.transform = `scale(${ratio})`;
+        slot.inner.style.transformOrigin = '0 0';
+      } else if (slot.inner.style.transform) {
+        slot.inner.style.transform = '';
+      }
     }
 
-    if (this.scrollContainer.scrollHeight > 0) {
-      this.scrollContainer.scrollTop = scrollRatio * this.scrollContainer.scrollHeight;
+    if (oldScrollH > 0 && totalHeightEst > 0) {
+      this.scrollContainer.scrollTop = scrollRatio * totalHeightEst;
     }
 
     clearTimeout(this.zoomSettleTimer);
     if (immediate) {
       this._commitZoomRender();
     } else {
-      this.zoomSettleTimer = setTimeout(() => this._commitZoomRender(), ZOOM_SETTLE_MS);
+      this.zoomSettleTimer = setTimeout(() => this._commitZoomRender(), this.profile.zoomSettleMs);
     }
   }
 
@@ -211,27 +302,23 @@ export class VirtualPageManager {
     this.renderScale = this.scale;
     this.cancelAllTasks();
     for (const slot of this.slots.values()) {
-      const w = parseFloat(slot.el.style.width) || 600;
-      const h = parseFloat(slot.el.style.height) || 800;
+      const w = slot.cssW || parseFloat(slot.el.style.width) || 600;
+      const h = slot.cssH || parseFloat(slot.el.style.height) || 800;
       slot.inner.style.width = `${w}px`;
       slot.inner.style.height = `${h}px`;
       slot.inner.style.transform = '';
       slot.renderedScale = null;
+      slot.textLayerRendered = false;
     }
     this.lru = [];
+    this.onZoomCommit(this.renderScale);
     this._scheduleVisibleRender(0);
   }
 
-  rebuildSlots() {
-    this.cancelAllTasks();
+  _createObserver() {
     if (this.observer) {
       this.observer.disconnect();
     }
-    this.slots.clear();
-    this.visibleIds.clear();
-    this.lru = [];
-    this.pagesContainer.textContent = '';
-
     this.observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
@@ -239,19 +326,29 @@ export class VirtualPageManager {
           if (!pageId) continue;
           if (entry.isIntersecting) {
             this.visibleIds.add(pageId);
+            this.onPageVisible(pageId);
           } else {
             this.visibleIds.delete(pageId);
             this._cancelTask(pageId);
           }
         }
-        this._scheduleVisibleRender(SCROLL_DEBOUNCE_MS);
+        this._scheduleVisibleRender(this.profile.scrollDebounceMs);
       },
       {
         root: this.scrollContainer,
-        rootMargin: '800px 0px',
+        rootMargin: this.profile.rootMargin,
         threshold: 0.01,
       }
     );
+  }
+
+  rebuildSlots() {
+    this.cancelAllTasks();
+    this._createObserver();
+    this.slots.clear();
+    this.visibleIds.clear();
+    this.lru = [];
+    this.pagesContainer.textContent = '';
 
     const frag = document.createDocumentFragment();
     this.store.pages.forEach((page, idx) => {
@@ -304,8 +401,11 @@ export class VirtualPageManager {
         formLayer,
         overlay,
         pageBadge,
+        cssW,
+        cssH,
         renderedScale: null,
         renderedRotation: page.rotation,
+        textLayerRendered: false,
       });
 
       this.observer.observe(el);
@@ -319,13 +419,14 @@ export class VirtualPageManager {
   _scheduleVisibleRender(delayMs) {
     clearTimeout(this.renderQueueTimer);
     this.renderQueueTimer = setTimeout(() => {
-      // Prioritize pages closest to currentPage first
       const ordered = [...this.visibleIds].sort((a, b) => {
         const ia = this.store.getPageIndex(a);
         const ib = this.store.getPageIndex(b);
         return Math.abs(ia + 1 - this.currentPage) - Math.abs(ib + 1 - this.currentPage);
       });
-      for (const pageId of ordered.slice(0, MAX_CACHE_SIZE)) {
+      const limit = this.profile.maxCacheSize;
+      const queue = [];
+      for (const pageId of ordered.slice(0, limit)) {
         const slot = this.slots.get(pageId);
         const page = this.store.getPage(pageId);
         if (!slot || !page) continue;
@@ -333,31 +434,42 @@ export class VirtualPageManager {
           this._touchLru(pageId);
           continue;
         }
-        if (!this.activeTasks.has(pageId)) {
-          this._renderPage(pageId);
+        if (!this.inFlightPages.has(pageId)) {
+          queue.push(pageId);
         }
       }
+      this.pendingQueue = queue;
+      this._pumpRenderQueue();
     }, delayMs);
+  }
+
+  _pumpRenderQueue() {
+    while (this.inFlightPages.size < this.profile.maxConcurrentRenders && this.pendingQueue.length > 0) {
+      const pageId = this.pendingQueue.shift();
+      if (!this.visibleIds.has(pageId) || this.inFlightPages.has(pageId)) continue;
+      this._renderPage(pageId);
+    }
+  }
+
+  _trimLruToLimit() {
+    const limit = this.profile.maxCacheSize;
+    while (this.lru.length > limit) {
+      const offIdx = this.lru.findIndex((id) => !this.visibleIds.has(id));
+      if (offIdx >= 0) {
+        const [offId] = this.lru.splice(offIdx, 1);
+        this._evictPage(offId);
+      } else {
+        const evictId = this.lru.shift();
+        this._evictPage(evictId);
+      }
+    }
   }
 
   _touchLru(pageId) {
     const idx = this.lru.indexOf(pageId);
     if (idx >= 0) this.lru.splice(idx, 1);
     this.lru.push(pageId);
-    while (this.lru.length > MAX_CACHE_SIZE) {
-      const evictId = this.lru.shift();
-      if (this.visibleIds.has(evictId) && this.lru.length <= MAX_CACHE_SIZE) {
-        // Prefer evicting an off-screen page first
-        const offIdx = this.lru.findIndex((id) => !this.visibleIds.has(id));
-        if (offIdx >= 0) {
-          const [offId] = this.lru.splice(offIdx, 1);
-          this.lru.unshift(evictId);
-          this._evictPage(offId);
-          continue;
-        }
-      }
-      this._evictPage(evictId);
-    }
+    this._trimLruToLimit();
   }
 
   _evictPage(pageId) {
@@ -367,11 +479,16 @@ export class VirtualPageManager {
     slot.canvas.width = 0;
     slot.canvas.height = 0;
     slot.textLayer.textContent = '';
+    slot.formLayer.textContent = '';
     slot.renderedScale = null;
+    slot.textLayerRendered = false;
     slot.pageBadge.style.display = '';
+    this.onPageEvict(pageId);
   }
 
   _cancelTask(pageId) {
+    const qIdx = this.pendingQueue.indexOf(pageId);
+    if (qIdx >= 0) this.pendingQueue.splice(qIdx, 1);
     const task = this.activeTasks.get(pageId);
     if (task) {
       try {
@@ -381,12 +498,16 @@ export class VirtualPageManager {
       }
       this.activeTasks.delete(pageId);
     }
+    this.inFlightPages.delete(pageId);
   }
 
   cancelAllTasks() {
+    this.pendingQueue.length = 0;
+    clearTimeout(this.textLayerIdleTimer);
     for (const pageId of [...this.activeTasks.keys()]) {
       this._cancelTask(pageId);
     }
+    this.inFlightPages.clear();
   }
 
   async _renderPage(pageId) {
@@ -394,29 +515,38 @@ export class VirtualPageManager {
     const pageEntry = this.store.getPage(pageId);
     if (!slot || !pageEntry) return;
 
+    this.inFlightPages.add(pageId);
     const targetScale = this.renderScale;
-    if (pageEntry.isBlank) {
-      slot.canvas.width = 0;
-      slot.canvas.height = 0;
-      slot.textLayer.textContent = '';
-      slot.formLayer.textContent = '';
-      slot.pageBadge.style.display = 'none';
-      slot.renderedScale = targetScale;
-      slot.renderedRotation = pageEntry.rotation;
-      slot.inner.style.background = '#ffffff';
-      this._touchLru(pageId);
-      return;
-    }
 
     try {
+      if (pageEntry.isBlank) {
+        slot.canvas.width = 0;
+        slot.canvas.height = 0;
+        slot.textLayer.textContent = '';
+        slot.formLayer.textContent = '';
+        slot.pageBadge.style.display = 'none';
+        slot.renderedScale = targetScale;
+        slot.renderedRotation = pageEntry.rotation;
+        slot.textLayerRendered = true;
+        slot.inner.style.background = '#ffffff';
+        this._touchLru(pageId);
+        return;
+      }
+
       const pdfPage = await this.getSourcePage(pageEntry);
       if (!pdfPage || !this.visibleIds.has(pageId) || this.renderScale !== targetScale) return;
 
       const cssScale = targetScale * (96 / 72);
       const viewport = pdfPage.getViewport({ scale: cssScale, rotation: (pdfPage.rotate + pageEntry.rotation) % 360 });
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const maxDimScale = Math.min(MAX_CANVAS_SIDE / Math.max(1, viewport.width), MAX_CANVAS_SIDE / Math.max(1, viewport.height));
-      const outputScale = Math.max(1, Math.min(dpr, maxDimScale));
+      const dpr = Math.min(window.devicePixelRatio || 1, this.profile.maxDpr);
+      const maxDimScale = Math.min(
+        this.profile.maxCanvasSide / Math.max(1, viewport.width),
+        this.profile.maxCanvasSide / Math.max(1, viewport.height)
+      );
+      const maxAreaScale = Math.sqrt(
+        this.profile.maxCanvasPixels / Math.max(1, viewport.width * viewport.height)
+      );
+      const outputScale = Math.max(0.25, Math.min(dpr, maxDimScale, maxAreaScale));
 
       slot.canvas.width = Math.max(1, Math.floor(viewport.width * outputScale));
       slot.canvas.height = Math.max(1, Math.floor(viewport.height * outputScale));
@@ -443,20 +573,18 @@ export class VirtualPageManager {
       slot.pageBadge.style.display = 'none';
       slot.renderedScale = targetScale;
       slot.renderedRotation = pageEntry.rotation;
+      slot.textLayerRendered = false;
       this._touchLru(pageId);
+      this.onPageVisible(pageId);
 
-      // Render selectable text layer (non-blocking)
+      // Selectable TextLayer: immediate in standard mode, idle-deferred for current page in Low-End Mode
       slot.textLayer.textContent = '';
       slot.textLayer.style.width = `${Math.floor(viewport.width)}px`;
       slot.textLayer.style.height = `${Math.floor(viewport.height)}px`;
-      const textContent = await pdfPage.getTextContent();
-      if (this.visibleIds.has(pageId) && this.renderScale === targetScale) {
-        const textLayer = new pdfjsLib.TextLayer({
-          textContentSource: textContent,
-          container: slot.textLayer,
-          viewport,
-        });
-        await textLayer.render().catch(() => {});
+      if (!this.profile.lazyTextLayer) {
+        await this._renderTextLayerForSlot(pdfPage, viewport, pageId, slot, targetScale);
+      } else if (!this.suspendTextLayer) {
+        this._scheduleLazyTextLayer();
       }
 
       // Render AcroForm inputs overlay
@@ -465,6 +593,53 @@ export class VirtualPageManager {
       this.activeTasks.delete(pageId);
       if (err && err.name === 'RenderingCancelledException') return;
       this.onRenderError(err);
+    } finally {
+      this.inFlightPages.delete(pageId);
+      this._pumpRenderQueue();
+    }
+  }
+
+  async _renderTextLayerForSlot(pdfPage, viewport, pageId, slot, targetScale) {
+    try {
+      const textContent = await pdfPage.getTextContent();
+      if (this.visibleIds.has(pageId) && this.renderScale === targetScale && !slot.textLayerRendered) {
+        slot.textLayer.textContent = '';
+        const textLayer = new pdfjsLib.TextLayer({
+          textContentSource: textContent,
+          container: slot.textLayer,
+          viewport,
+        });
+        await textLayer.render().catch(() => {});
+        slot.textLayerRendered = true;
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  _scheduleLazyTextLayer() {
+    clearTimeout(this.textLayerIdleTimer);
+    if (this.suspendTextLayer) return;
+    this.textLayerIdleTimer = setTimeout(() => {
+      this.ensureVisibleTextLayers(true);
+    }, 240);
+  }
+
+  async ensureVisibleTextLayers(currentPageOnly = false) {
+    const targetScale = this.renderScale;
+    const candidates = currentPageOnly
+      ? [this.store.pages[this.currentPage - 1]?.id].filter(Boolean)
+      : [...this.visibleIds];
+    for (const pageId of candidates) {
+      const slot = this.slots.get(pageId);
+      const pageEntry = this.store.getPage(pageId);
+      if (!slot || !pageEntry || pageEntry.isBlank || slot.textLayerRendered) continue;
+      if (slot.renderedScale !== targetScale || !this.visibleIds.has(pageId)) continue;
+      const pdfPage = await this.getSourcePage(pageEntry);
+      if (!pdfPage || this.renderScale !== targetScale) return;
+      const cssScale = targetScale * (96 / 72);
+      const viewport = pdfPage.getViewport({ scale: cssScale, rotation: (pdfPage.rotate + pageEntry.rotation) % 360 });
+      await this._renderTextLayerForSlot(pdfPage, viewport, pageId, slot, targetScale);
     }
   }
 
@@ -537,7 +712,11 @@ export class VirtualPageManager {
     }
   }
 
+  // O(visibleIds) scroll tracker (never queries 500 off-screen page rects per scroll frame!)
   _handleScroll() {
+    if (this.profile.lazyTextLayer) {
+      clearTimeout(this.textLayerIdleTimer);
+    }
     if (this.scrollRaf) return;
     this.scrollRaf = requestAnimationFrame(() => {
       this.scrollRaf = null;
@@ -546,21 +725,29 @@ export class VirtualPageManager {
       let bestPage = this.currentPage;
       let bestDist = Infinity;
 
-      this.store.pages.forEach((p, idx) => {
-        const slot = this.slots.get(p.id);
-        if (!slot) return;
+      const scanIds = this.visibleIds.size > 0
+        ? this.visibleIds
+        : this.store.pages.map((p) => p.id);
+
+      for (const pageId of scanIds) {
+        const slot = this.slots.get(pageId);
+        if (!slot) continue;
         const r = slot.el.getBoundingClientRect();
         const center = (r.top + r.bottom) * 0.5;
         const dist = Math.abs(center - midY);
         if (dist < bestDist) {
           bestDist = dist;
-          bestPage = idx + 1;
+          const idx = this.store.getPageIndex(pageId);
+          if (idx >= 0) bestPage = idx + 1;
         }
-      });
+      }
 
       if (bestPage !== this.currentPage) {
         this.currentPage = bestPage;
         this.onPageChange(bestPage, this.store.pages.length);
+      }
+      if (this.profile.lazyTextLayer && !this.suspendTextLayer) {
+        this._scheduleLazyTextLayer();
       }
     });
   }
@@ -571,7 +758,7 @@ export class VirtualPageManager {
     if (!page) return;
     const slot = this.slots.get(page.id);
     if (slot) {
-      slot.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      slot.el.scrollIntoView({ behavior: this.profile.scrollBehavior, block: 'start' });
       this.currentPage = idx + 1;
       this.onPageChange(this.currentPage, this.store.pages.length);
     }
@@ -589,7 +776,8 @@ export class VirtualPageManager {
     const pdfPage = await this.getSourcePage(pageEntry);
     if (!pdfPage) return;
     const unscaled = pdfPage.getViewport({ scale: 1, rotation: (pdfPage.rotate + pageEntry.rotation) % 360 });
-    const scale = targetWidth / unscaled.width;
+    const effWidth = this.lowEndMode ? Math.min(targetWidth, 104) : targetWidth;
+    const scale = effWidth / unscaled.width;
     const vp = pdfPage.getViewport({ scale, rotation: (pdfPage.rotate + pageEntry.rotation) % 360 });
     canvas.dir = 'ltr';
     canvas.width = Math.max(1, Math.floor(vp.width));
@@ -617,7 +805,7 @@ export class VirtualPageManager {
         }
         const content = await pdfPage.getTextContent();
         let lineY = null;
-        let parts = [];
+        const parts = [];
         for (const item of content.items) {
           if (!item || typeof item.str !== 'string') continue;
           const y = item.transform ? Math.round(item.transform[5]) : null;
@@ -680,6 +868,13 @@ export class VirtualPageManager {
   }
 
   destroy() {
+    clearTimeout(this.renderQueueTimer);
+    clearTimeout(this.zoomSettleTimer);
+    clearTimeout(this.textLayerIdleTimer);
+    if (this.scrollRaf) {
+      cancelAnimationFrame(this.scrollRaf);
+      this.scrollRaf = null;
+    }
     this.scrollContainer.removeEventListener('scroll', this._onScroll);
     if (this.observer) this.observer.disconnect();
     this.destroyDocs();

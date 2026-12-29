@@ -190,6 +190,16 @@ html, body {
   background: var(--bg-panel);
 }
 
+.perf-toggle {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.perf-toggle.active {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
 .primary-top-btn, .btn-primary {
   background: var(--blue);
   color: #fff;
@@ -732,9 +742,30 @@ html, body {
   cursor: crosshair;
   touch-action: none;
 }
-.pdf-annot-overlay[data-tool="eraser"] {
+.pdf-annot-overlay[data-tool="eraser"],
+.pdf-annot-overlay[data-hw-eraser="1"] {
   touch-action: none;
-  cursor: none;
+  cursor: var(--eraser-cursor, none);
+}
+
+/* Dual-Canvas Vector Layers & Discrete DOM Layer */
+.annot-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  direction: ltr;
+}
+.annot-hl-canvas,
+.annot-hl-active {
+  mix-blend-mode: multiply;
+}
+.annot-dom-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  direction: ltr;
 }
 
 /* Prevent existing strokes/annotations from hijacking pointer or flipping cursor to 'pointer' while drawing, highlighting, or erasing */
@@ -815,12 +846,14 @@ html, body {
 
 .eraser-cursor {
   position: fixed;
+  top: 0;
+  left: 0;
   pointer-events: none;
   border-radius: 50%;
   border: 2px solid #e11d48;
   background: rgba(225, 29, 72, 0.12);
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.85);
-  transform: translate(-50%, -50%);
+  will-change: transform;
   z-index: 95;
 }
 .eraser-cursor[data-mode="stroke"] {
@@ -1285,6 +1318,34 @@ html, body {
 }
 .toast.ok { border-inline-start: 3px solid var(--green); }
 .toast.err { border-inline-start: 3px solid var(--danger); }
+
+/* Low-End Device Mode (Pre-2012 PCs / Integrated GPUs / 2-4GB RAM) */
+[data-perf="low"] {
+  --shadow-md: 0 0 0 1px var(--border-strong);
+  --shadow-page: 0 0 0 1px var(--border-strong);
+  --bg-floating: var(--bg-panel);
+}
+[data-perf="low"] *,
+[data-perf="low"] *::before,
+[data-perf="low"] *::after {
+  transition: none !important;
+  animation-duration: 0.001ms !important;
+}
+[data-perf="low"] .pdf-scroll-container {
+  will-change: auto;
+}
+[data-perf="low"] .annot-hl-canvas,
+[data-perf="low"] .annot-hl-active,
+[data-perf="low"] .annot-highlighter-path {
+  mix-blend-mode: normal !important;
+}
+[data-perf="low"] .thumb-item canvas,
+[data-perf="low"] .annot-note-pin,
+[data-perf="low"] .selection-group-bar,
+[data-perf="low"] .loading-bar,
+[data-perf="low"] .toast {
+  box-shadow: none !important;
+}
 
 /* Print isolation: never print app chrome or sidebars */
 @media print {

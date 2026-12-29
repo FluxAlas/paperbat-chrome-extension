@@ -10,6 +10,7 @@ const COPY = {
     subtitle: 'based on Paperbat',
     badge: 'Standalone',
     enabled: 'Use as Chrome PDF Reader',
+    lowEnd: 'Low-End Mode (Pre-2012 PCs)',
     themeDark: 'Dark Studio',
     themeLight: 'Light Paper',
     openStudio: 'Open AlasPDF / Local PDF',
@@ -27,6 +28,7 @@ const COPY = {
     subtitle: 'بر پایه‌ی Paperbat',
     badge: 'مستقل · آفلاین',
     enabled: 'استفاده به‌عنوان PDF Reader پیش‌فرض Chrome',
+    lowEnd: 'حالت سیستم ضعیف (فوق‌سبک · ۲۰۱۲ به قبل)',
     themeDark: 'تم تیره',
     themeLight: 'تم روشن',
     openStudio: 'باز کردن استودیو / فایل PDF',
@@ -52,6 +54,7 @@ function getCurrentVersion() {
 
 const state = {
   enabled: true,
+  lowEndMode: false,
   theme: 'dark',
   lang: 'en',
   version: getCurrentVersion(),
@@ -98,6 +101,8 @@ function applyUI() {
   document.getElementById('standalone-badge').textContent = t.badge;
   document.getElementById('label-enabled').textContent = t.enabled;
   document.getElementById('enabled-toggle').checked = state.enabled;
+  document.getElementById('label-low-end').textContent = t.lowEnd;
+  document.getElementById('low-end-toggle').checked = state.lowEndMode;
   document.getElementById('theme-toggle').textContent = state.theme === 'dark' ? t.themeDark : t.themeLight;
   document.querySelectorAll('#lang-switch .lang-opt').forEach((btn) => {
     const active = btn.dataset.lang === state.lang;
@@ -151,13 +156,18 @@ async function checkForUpdates() {
 }
 
 async function init() {
-  const stored = await chrome.storage.local.get({ enabled: true, theme: 'dark', lang: 'en' });
+  const stored = await chrome.storage.local.get({ enabled: true, lowEndMode: false, theme: 'dark', lang: 'en' });
   Object.assign(state, stored);
   applyUI();
 
   document.getElementById('enabled-toggle').addEventListener('change', async (e) => {
     state.enabled = Boolean(e.target.checked);
     await chrome.storage.local.set({ enabled: state.enabled });
+  });
+
+  document.getElementById('low-end-toggle').addEventListener('change', async (e) => {
+    state.lowEndMode = Boolean(e.target.checked);
+    await chrome.storage.local.set({ lowEndMode: state.lowEndMode });
   });
 
   document.getElementById('theme-toggle').addEventListener('click', async () => {
@@ -185,6 +195,7 @@ async function init() {
       if (area !== 'local') return;
       let changed = false;
       if (changes.enabled) { state.enabled = Boolean(changes.enabled.newValue); changed = true; }
+      if (changes.lowEndMode) { state.lowEndMode = Boolean(changes.lowEndMode.newValue); changed = true; }
       if (changes.theme && changes.theme.newValue) { state.theme = changes.theme.newValue; changed = true; }
       if (changes.lang && changes.lang.newValue) { state.lang = changes.lang.newValue; changed = true; }
       if (changed) applyUI();
