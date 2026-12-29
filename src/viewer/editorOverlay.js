@@ -1011,6 +1011,16 @@ export class EditorOverlayManager {
           didPushHistory = true;
         }
         this.store.replacePageAnnotations(pageId, res.annotations, false);
+        if (this.selection && this.selection.pageId === pageId) {
+          const alive = new Set(res.annotations.map((a) => a.id));
+          for (const id of [...this.selection.ids]) {
+            if (!alive.has(id)) this.selection.ids.delete(id);
+          }
+          if (!this.selection.ids.size) {
+            this.selection = null;
+            this.onSelectChange(null);
+          }
+        }
         this.renderPage(pageId);
       }
     };

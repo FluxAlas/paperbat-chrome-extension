@@ -538,6 +538,84 @@ test('Two-mode Eraser: Partial (area vector split) and Whole-Stroke (Microsoft E
   assert.equal(strokeRes.annotations[0].id, 'stroke-b');
 });
 
+test('Universal Eraser: erases Underline, Strikeout, Box Highlight, Circle/Rect/Line/Arrow, Text, Note, Stamp, Redact & Image', () => {
+  const vw = 600;
+  const vh = 800;
+
+  // 1) Underline & Strikeout: partial split into 2 rects, whole-stroke deletes completely
+  const underline = { id: 'u1', type: 'underline', color: '#1473e6', strokeWidth: 2, rects: [{ x: 0.1, y: 0.2, w: 0.8, h: 0.03 }] };
+  const strikeout = { id: 's1', type: 'strikeout', color: '#e11d48', strokeWidth: 2, rects: [{ x: 0.1, y: 0.35, w: 0.8, h: 0.04 }] };
+  const boxHl = { id: 'h1', type: 'highlight', color: '#fde047', opacity: 0.35, rects: [{ x: 0.1, y: 0.5, w: 0.8, h: 0.04 }] };
+
+  const uPartial = eraseStrokes([underline], { x: 0.5, y: 0.21 }, { x: 0.5, y: 0.25 }, 16, 'partial', vw, vh);
+  assert.equal(uPartial.changed, true);
+  assert.equal(uPartial.annotations.length, 1);
+  assert.equal(uPartial.annotations[0].type, 'underline');
+  assert.equal(uPartial.annotations[0].rects.length, 2);
+
+  const uWhole = eraseStrokes([underline], { x: 0.5, y: 0.21 }, { x: 0.5, y: 0.25 }, 16, 'stroke', vw, vh);
+  assert.equal(uWhole.changed, true);
+  assert.equal(uWhole.annotations.length, 0);
+
+  const sPartial = eraseStrokes([strikeout], { x: 0.5, y: 0.36 }, { x: 0.5, y: 0.38 }, 16, 'partial', vw, vh);
+  assert.equal(sPartial.changed, true);
+  assert.equal(sPartial.annotations[0].rects.length, 2);
+
+  const sWhole = eraseStrokes([strikeout], { x: 0.5, y: 0.37 }, { x: 0.5, y: 0.37 }, 16, 'stroke', vw, vh);
+  assert.equal(sWhole.changed, true);
+  assert.equal(sWhole.annotations.length, 0);
+
+  const hPartial = eraseStrokes([boxHl], { x: 0.5, y: 0.52 }, { x: 0.5, y: 0.52 }, 16, 'partial', vw, vh);
+  assert.equal(hPartial.changed, true);
+  assert.equal(hPartial.annotations[0].rects.length, 2);
+
+  const hWhole = eraseStrokes([boxHl], { x: 0.5, y: 0.52 }, { x: 0.5, y: 0.52 }, 16, 'stroke', vw, vh);
+  assert.equal(hWhole.changed, true);
+  assert.equal(hWhole.annotations.length, 0);
+
+  // 2) Circle (ellipse): hollow center is NOT erased, touching ring carves 1 stitched open arc in partial mode or deletes whole circle in stroke mode
+  const circle = { id: 'c1', type: 'shape', shape: 'ellipse', x: 0.2, y: 0.2, w: 0.4, h: 0.3, color: '#1473e6', strokeWidth: 2.5 };
+  const missCenter = eraseStrokes([circle], { x: 0.4, y: 0.35 }, { x: 0.4, y: 0.35 }, 16, 'partial', vw, vh);
+  assert.equal(missCenter.changed, false);
+
+  const carveTop = eraseStrokes([circle], { x: 0.4, y: 0.19 }, { x: 0.4, y: 0.21 }, 16, 'partial', vw, vh);
+  assert.equal(carveTop.changed, true);
+  assert.equal(carveTop.annotations.length, 1, 'Carving one bite out of a circle must stitch into 1 continuous arc');
+  assert.equal(carveTop.annotations[0].type, 'draw');
+
+  const delCircle = eraseStrokes([circle], { x: 0.4, y: 0.2 }, { x: 0.4, y: 0.2 }, 16, 'stroke', vw, vh);
+  assert.equal(delCircle.changed, true);
+  assert.equal(delCircle.annotations.length, 0);
+
+  // 3) Rect, Line & Arrow shapes
+  const rect = { id: 'r1', type: 'shape', shape: 'rect', x: 0.1, y: 0.1, w: 0.3, h: 0.2, color: '#16a34a', strokeWidth: 2 };
+  const line = { id: 'l1', type: 'shape', shape: 'line', x: 0.1, y: 0.6, w: 0.6, h: 0, x1: 0.1, y1: 0.6, x2: 0.7, y2: 0.6, color: '#e11d48', strokeWidth: 2 };
+  const arrow = { id: 'a1', type: 'shape', shape: 'arrow', x: 0.1, y: 0.7, w: 0.5, h: 0, x1: 0.1, y1: 0.7, x2: 0.6, y2: 0.7, color: '#1473e6', strokeWidth: 2 };
+
+  assert.equal(eraseStrokes([rect], { x: 0.25, y: 0.1 }, { x: 0.25, y: 0.1 }, 14, 'stroke', vw, vh).annotations.length, 0);
+  const lineSplit = eraseStrokes([line], { x: 0.4, y: 0.59 }, { x: 0.4, y: 0.61 }, 14, 'partial', vw, vh);
+  assert.equal(lineSplit.changed, true);
+  assert.equal(lineSplit.annotations.length, 2);
+  assert.equal(eraseStrokes([arrow], { x: 0.6, y: 0.7 }, { x: 0.6, y: 0.7 }, 14, 'stroke', vw, vh).annotations.length, 0);
+
+  // 4) Text, Note, Stamp, Redact, Image & Signature
+  const objs = [
+    { id: 't1', type: 'text', x: 0.1, y: 0.1, w: 0.3, h: 0.05, text: 'Hello World', fontSize: 16 },
+    { id: 'n1', type: 'note', x: 0.8, y: 0.15, text: 'Sticky' },
+    { id: 'st1', type: 'stamp', x: 0.1, y: 0.3, w: 0.22, h: 0.065, text: 'APPROVED' },
+    { id: 'rd1', type: 'redact', x: 0.5, y: 0.3, w: 0.2, h: 0.05 },
+    { id: 'im1', type: 'image', x: 0.1, y: 0.5, w: 0.2, h: 0.15, dataUrl: 'data:image/png;base64,AA==' },
+    { id: 'sg1', type: 'signature', x: 0.5, y: 0.5, w: 0.24, h: 0.08, dataUrl: 'data:image/png;base64,AA==' },
+  ];
+  assert.equal(eraseStrokes(objs, { x: 0.95, y: 0.95 }, { x: 0.95, y: 0.95 }, 10, 'partial', vw, vh).changed, false);
+  assert.equal(eraseStrokes([objs[0]], { x: 0.14, y: 0.11 }, { x: 0.14, y: 0.11 }, 12, 'partial', vw, vh).annotations.length, 0);
+  assert.equal(eraseStrokes([objs[1]], { x: 0.8, y: 0.15 }, { x: 0.8, y: 0.15 }, 12, 'partial', vw, vh).annotations.length, 0);
+  assert.equal(eraseStrokes([objs[2]], { x: 0.2, y: 0.33 }, { x: 0.2, y: 0.33 }, 12, 'partial', vw, vh).annotations.length, 0);
+  assert.equal(eraseStrokes([objs[3]], { x: 0.6, y: 0.32 }, { x: 0.6, y: 0.32 }, 12, 'partial', vw, vh).annotations.length, 0);
+  assert.equal(eraseStrokes([objs[4]], { x: 0.2, y: 0.57 }, { x: 0.2, y: 0.57 }, 12, 'partial', vw, vh).annotations.length, 0);
+  assert.equal(eraseStrokes([objs[5]], { x: 0.6, y: 0.54 }, { x: 0.6, y: 0.54 }, 12, 'partial', vw, vh).annotations.length, 0);
+});
+
 test('Standalone Browser Pro Tools: DOCX, MD, HTML, TXT, Summary, Watermark, Bates, Sanitize, Compress & Preflight', async () => {
   const sampleTexts = [
     'AlasPDF is a lightweight standalone PDF editor built for smooth reading and vector stylus writing.',

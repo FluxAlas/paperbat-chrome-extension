@@ -813,6 +813,157 @@ function makeSubId(baseId, idx) {
   return `${baseId}-s${idx}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
+function subdivideLinePts(a, b, maxSegPt = 2.5) {
+  const d = distPt(a, b);
+  const steps = Math.max(1, Math.ceil(d / maxSegPt));
+  const out = [a];
+  for (let s = 1; s <= steps; s++) {
+    const t = s / steps;
+    out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+  }
+  return out;
+}
+
+function segmentHitsFilledRectPt(e0, e1, minX, minY, maxX, maxY, pad) {
+  const eMinX = Math.min(e0.x, e1.x);
+  const eMaxX = Math.max(e0.x, e1.x);
+  const eMinY = Math.min(e0.y, e1.y);
+  const eMaxY = Math.max(e0.y, e1.y);
+  if (maxX + pad < eMinX || minX - pad > eMaxX || maxY + pad < eMinY || minY - pad > eMaxY) {
+    return false;
+  }
+  if (segmentIntersectsRect(e0, e1, { minX, minY, maxX, maxY })) return true;
+  const tl = { x: minX, y: minY };
+  const tr = { x: maxX, y: minY };
+  const br = { x: maxX, y: maxY };
+  const bl = { x: minX, y: maxY };
+  return (
+    segToSegDist(e0, e1, tl, tr) <= pad ||
+    segToSegDist(e0, e1, tr, br) <= pad ||
+    segToSegDist(e0, e1, br, bl) <= pad ||
+    segToSegDist(e0, e1, bl, tl) <= pad
+  );
+}
+
+function shapeToPolylinesPt(ann, vw, vh, maxSegPt = 2.5) {
+  const sw = Math.max(1, Number(ann.strokeWidth) || 2);
+  if (ann.shape === 'rect') {
+    const x0 = (ann.x || 0) * vw;
+    const y0 = (ann.y || 0) * vh;
+    const x1 = ((ann.x || 0) + (ann.w || 0)) * vw;
+    const y1 = ((ann.y || 0) + (ann.h || 0)) * vh;
+    const corners = [
+      { x: x0, y: y0 },
+      { x: x1, y: y0 },
+      { x: x1, y: y1 },
+      { x: x0, y: y1 },
+      { x: x0, y: y0 },
+    ];
+    const poly = [corners[0]];
+    for (let i = 1; i < corners.length; i++) {
+      poly.push(...subdivideLinePts(corners[i - 1], corners[i], maxSegPt).slice(1));
+    }
+    return [poly];
+  }
+  if (ann.shape === 'ellipse') {
+    const rx = Math.max(0.5, (ann.w || 0) * vw * 0.5);
+    const ry = Math.max(0.5, (ann.h || 0) * vh * 0.5);
+    const cx = ((ann.x || 0) + (ann.w || 0) * 0.5) * vw;
+    const cy = ((ann.y || 0) + (ann.h || 0) * 0.5) * vh;
+    const approxPerim = Math.PI * (3 * (rx + ry) - Math.sqrt((3 * rx + ry) * (rx + 3 * ry)));
+    const steps = Math.max(48, Math.min(180, Math.ceil(approxPerim / maxSegPt)));
+    const poly = [];
+    for (let i = 0; i <= steps; i++) {
+      const a = (i / steps) * Math.PI * 2;
+      poly.push({ x: cx + Math.cos(a) * rx, y: cy + Math.sin(a) * ry });
+    }
+    return [poly];
+  }
+  const x1 = (ann.x1 ?? ann.x ?? 0) * vw;
+  const y1 = (ann.y1 ?? ann.y ?? 0) * vh;
+  const x2 = (ann.x2 ?? ((ann.x || 0) + (ann.w || 0))) * vw;
+  const y2 = (ann.y2 ?? ((ann.y || 0) + (ann.h || 0))) * vh;
+  const shaft = subdivideLinePts({ x: x1, y: y1 }, { x: x2, y: y2 }, maxSegPt);
+  if (ann.shape === 'arrow') {
+    const ang = Math.atan2(y2 - y1, x2 - x1);
+    const len = Math.max(8, sw * 4);
+    const tip = { x: x2, y: y2 };
+    const left = { x: x2 - len * Math.cos(ang - 0.52), y: y2 - len * Math.sin(ang - 0.52) };
+    const right = { x: x2 - len * Math.cos(ang + 0.52), y: y2 - len * Math.sin(ang + 0.52) };
+    const head = [
+      ...subdivideLinePts(left, tip, maxSegPt),
+      ...subdivideLinePts(tip, right, maxSegPt).slice(1),
+    ];
+    return [shaft, head];
+  }
+  return [shaft];
+}
+
+function polylinesHitSegment(polylines, e0, e1, hitR) {
+  for (const pts of polylines) {
+    if (pts.length === 1 && perpDistToSegment(pts[0], e0, e1) <= hitR) return true;
+    for (let i = 1; i < pts.length; i++) {
+      if (segToSegDist(pts[i - 1], pts[i], e0, e1) <= hitR) return true;
+    }
+  }
+  return false;
+}
+
+function subtractSweepFromPolylines(polylines, sweepCenters, hitR) {
+  let pieces = polylines;
+  for (const c of sweepCenters) {
+    const nextPieces = [];
+    for (const poly of pieces) {
+      nextPieces.push(...subtractCircleFromPolyline(poly, c, hitR));
+    }
+    pieces = nextPieces;
+    if (!pieces.length) break;
+  }
+  return pieces;
+}
+
+function subtractHorizontalInterval(intervals, cutLo, cutHi) {
+  const out = [];
+  for (const [a, b] of intervals) {
+    if (cutHi <= a || cutLo >= b) {
+      out.push([a, b]);
+    } else {
+      if (cutLo > a) out.push([a, cutLo]);
+      if (cutHi < b) out.push([cutHi, b]);
+    }
+  }
+  return out;
+}
+
+function getDiscreteObjectRectPt(ann, vw, vh) {
+  if (ann.type === 'text') {
+    const fontSize = Math.max(8, Number(ann.fontSize) || 15);
+    const lines = String(ann.text || ' ').split('\n');
+    const maxChars = Math.max(1, ...lines.map((l) => l.length));
+    const maxAllowedW = (typeof ann.w === 'number' ? ann.w : 0.45) * vw;
+    const estW = Math.min(Math.max(maxAllowedW, fontSize * 3), Math.max(fontSize * 1.5, maxChars * fontSize * 0.62 + 8));
+    const estH = Math.max(fontSize * 1.35, lines.length * fontSize * 1.35 + 4);
+    const x0 = (ann.x || 0) * vw;
+    const y0 = (ann.y || 0) * vh;
+    return { minX: x0, minY: y0, maxX: x0 + estW, maxY: y0 + estH };
+  }
+  if (ann.type === 'stamp') {
+    const x0 = (ann.x || 0) * vw;
+    const y0 = (ann.y || 0) * vh;
+    const w = (ann.w || 0.22) * vw;
+    const h = (ann.h || 0.065) * vh;
+    return { minX: x0, minY: y0, maxX: x0 + w, maxY: y0 + h };
+  }
+  if (ann.type === 'redact' || ann.type === 'image' || ann.type === 'signature') {
+    const x0 = (ann.x || 0) * vw;
+    const y0 = (ann.y || 0) * vh;
+    const w = Math.max(4, (ann.w || 0) * vw);
+    const h = Math.max(4, (ann.h || 0) * vh);
+    return { minX: x0, minY: y0, maxX: x0 + w, maxY: y0 + h };
+  }
+  return null;
+}
+
 export function eraseStrokes(
   annotations,
   segStart,
@@ -846,46 +997,232 @@ export function eraseStrokes(
   const next = [];
 
   for (const ann of annotations) {
-    if (ann.type !== 'draw' || !Array.isArray(ann.points) || ann.points.length === 0) {
-      next.push(ann);
-      continue;
-    }
+    // 1) Freehand Pen & Vector Highlighter strokes
+    if (ann.type === 'draw' && Array.isArray(ann.points) && ann.points.length > 0) {
+      const sw = Number(ann.strokeWidth) || 2.5;
+      const hitR = rBase + sw * 0.45;
+      const bbox = computeStrokeBBox(ann.points, vw, vh);
 
-    const sw = Number(ann.strokeWidth) || 2.5;
-    const hitR = rBase + sw * 0.45;
-    const bbox = computeStrokeBBox(ann.points, vw, vh);
-
-    if (
-      bbox.maxX + hitR < eMinX ||
-      bbox.minX - hitR > eMaxX ||
-      bbox.maxY + hitR < eMinY ||
-      bbox.minY - hitR > eMaxY
-    ) {
-      next.push(ann);
-      continue;
-    }
-
-    const dot = Boolean(ann.isDot) || isStrokeDot(ann.points, vw, vh, sw);
-    if (dot) {
-      const c = toPt(dotCenter(ann.points), vw, vh);
-      if (perpDistToSegment(c, e0, e1) <= hitR) {
-        changed = true;
+      if (
+        bbox.maxX + hitR < eMinX ||
+        bbox.minX - hitR > eMaxX ||
+        bbox.maxY + hitR < eMinY ||
+        bbox.minY - hitR > eMaxY
+      ) {
+        next.push(ann);
         continue;
       }
-      next.push(ann);
+
+      const dot = Boolean(ann.isDot) || isStrokeDot(ann.points, vw, vh, sw);
+      if (dot) {
+        const c = toPt(dotCenter(ann.points), vw, vh);
+        if (perpDistToSegment(c, e0, e1) <= hitR) {
+          changed = true;
+          continue;
+        }
+        next.push(ann);
+        continue;
+      }
+
+      if (mode === 'stroke') {
+        const pts = flattenStrokeToPts(ann.points, vw, vh, Boolean(ann.smoothed), Math.max(2.5, rBase * 0.5));
+        if (polylinesHitSegment([pts], e0, e1, hitR)) {
+          changed = true;
+          continue;
+        }
+        next.push(ann);
+        continue;
+      }
+
+      const dense = flattenStrokeToPts(ann.points, vw, vh, Boolean(ann.smoothed), Math.max(1.5, rBase * 0.25));
+      if (!polylinesHitSegment([dense], e0, e1, hitR)) {
+        next.push(ann);
+        continue;
+      }
+
+      const pieces = subtractSweepFromPolylines([dense], sweepCenters, hitR);
+      changed = true;
+      const minDustLen = Math.max(0.4, sw * 0.2);
+      let subIdx = 0;
+      for (const poly of pieces) {
+        const len = polylineLength(poly);
+        if (len < minDustLen) continue;
+        const compact = rdpSimplifyPts(poly, 0.25);
+        const normPts = compact.map((p) => toNorm(p, vw, vh));
+        const pieceIsDot = isStrokeDot(normPts, vw, vh, sw);
+        next.push({
+          ...ann,
+          id: subIdx === 0 ? ann.id : makeSubId(ann.id, subIdx),
+          points: pieceIsDot ? [dotCenter(normPts)] : normPts,
+          isDot: pieceIsDot,
+          smoothed: false,
+        });
+        subIdx += 1;
+      }
       continue;
     }
 
-    if (mode === 'stroke') {
-      const pts = flattenStrokeToPts(ann.points, vw, vh, Boolean(ann.smoothed), Math.max(2.5, rBase * 0.5));
-      let hit = false;
-      for (let i = 1; i < pts.length; i++) {
-        if (segToSegDist(pts[i - 1], pts[i], e0, e1) <= hitR) {
-          hit = true;
-          break;
+    // 2) Geometric Shapes (rect, ellipse/circle, line, arrow)
+    if (ann.type === 'shape') {
+      const sw = Math.max(1, Number(ann.strokeWidth) || 2);
+      const hitR = rBase + sw * 0.5;
+      const polylines = shapeToPolylinesPt(ann, vw, vh, Math.max(1.5, rBase * 0.25));
+      if (!polylinesHitSegment(polylines, e0, e1, hitR)) {
+        next.push(ann);
+        continue;
+      }
+      changed = true;
+      if (mode === 'stroke') {
+        continue;
+      }
+      // Partial / Area eraser carves directly into the shape outline and preserves remaining vector arcs/edges
+      let pieces = subtractSweepFromPolylines(polylines, sweepCenters, hitR);
+      // For closed shapes (rect / ellipse), stitch first & last piece when both touch the synthetic seam point
+      if ((ann.shape === 'rect' || ann.shape === 'ellipse') && pieces.length >= 2) {
+        const first = pieces[0];
+        const last = pieces[pieces.length - 1];
+        if (distPt(last[last.length - 1], first[0]) < 0.75) {
+          pieces = [[...last, ...first.slice(1)], ...pieces.slice(1, -1)];
         }
       }
-      if (hit) {
+      const minDustLen = Math.max(0.6, sw * 0.25);
+      let subIdx = 0;
+      for (const poly of pieces) {
+        if (polylineLength(poly) < minDustLen) continue;
+        const compact = rdpSimplifyPts(poly, 0.25);
+        const normPts = compact.map((p) => toNorm(p, vw, vh));
+        const pieceIsDot = isStrokeDot(normPts, vw, vh, sw);
+        next.push({
+          id: subIdx === 0 ? ann.id : makeSubId(ann.id, subIdx),
+          type: 'draw',
+          color: ann.color || '#1473e6',
+          opacity: typeof ann.opacity === 'number' ? ann.opacity : 1,
+          strokeWidth: sw,
+          points: pieceIsDot ? [dotCenter(normPts)] : normPts,
+          isDot: pieceIsDot,
+          smoothed: false,
+        });
+        subIdx += 1;
+      }
+      continue;
+    }
+
+    // 3) Underline & Strikeout markups
+    if (ann.type === 'underline' || ann.type === 'strikeout') {
+      const rects = Array.isArray(ann.rects) && ann.rects.length
+        ? ann.rects
+        : (typeof ann.x === 'number' ? [{ x: ann.x, y: ann.y, w: ann.w || 0, h: ann.h || 0 }] : []);
+      if (!rects.length) {
+        next.push(ann);
+        continue;
+      }
+      const sw = Number(ann.strokeWidth) || 1.6;
+      const hitR = rBase + sw * 0.5;
+      let anyHit = false;
+      const lineSpecs = rects.map((r) => {
+        const yPt = (ann.type === 'underline' ? r.y + r.h : r.y + r.h * 0.5) * vh;
+        const a = { x: r.x * vw, y: yPt };
+        const b = { x: (r.x + r.w) * vw, y: yPt };
+        const hit = segToSegDist(a, b, e0, e1) <= hitR;
+        if (hit) anyHit = true;
+        return { r, a, b, hit };
+      });
+      if (!anyHit) {
+        next.push(ann);
+        continue;
+      }
+      changed = true;
+      if (mode === 'stroke') {
+        continue;
+      }
+      const remainingRects = [];
+      const minKeepPt = Math.max(1.5, sw);
+      for (const spec of lineSpecs) {
+        if (!spec.hit) {
+          remainingRects.push(spec.r);
+          continue;
+        }
+        const pieces = subtractSweepFromPolylines([[spec.a, spec.b]], sweepCenters, hitR);
+        for (const poly of pieces) {
+          const xLo = Math.min(poly[0].x, poly[poly.length - 1].x);
+          const xHi = Math.max(poly[0].x, poly[poly.length - 1].x);
+          if (xHi - xLo >= minKeepPt) {
+            remainingRects.push({
+              x: clamp01(xLo / vw),
+              y: spec.r.y,
+              w: clamp01((xHi - xLo) / vw),
+              h: spec.r.h,
+            });
+          }
+        }
+      }
+      if (remainingRects.length > 0) {
+        next.push({ ...ann, rects: remainingRects });
+      }
+      continue;
+    }
+
+    // 4) Legacy / Text-selection rectangular Highlights
+    if (ann.type === 'highlight') {
+      const rects = Array.isArray(ann.rects) && ann.rects.length
+        ? ann.rects
+        : (typeof ann.x === 'number' ? [{ x: ann.x, y: ann.y, w: ann.w || 0, h: ann.h || 0 }] : []);
+      if (!rects.length) {
+        next.push(ann);
+        continue;
+      }
+      let anyHit = false;
+      const rectSpecs = rects.map((r) => {
+        const x0 = r.x * vw;
+        const y0 = r.y * vh;
+        const x1 = (r.x + r.w) * vw;
+        const y1 = (r.y + r.h) * vh;
+        const hit = segmentHitsFilledRectPt(e0, e1, x0, y0, x1, y1, rBase);
+        if (hit) anyHit = true;
+        return { r, x0, y0, x1, y1, hit };
+      });
+      if (!anyHit) {
+        next.push(ann);
+        continue;
+      }
+      changed = true;
+      if (mode === 'stroke') {
+        continue;
+      }
+      const remainingRects = [];
+      for (const spec of rectSpecs) {
+        if (!spec.hit) {
+          remainingRects.push(spec.r);
+          continue;
+        }
+        let intervals = [[spec.x0, spec.x1]];
+        for (const c of sweepCenters) {
+          if (c.y + rBase >= spec.y0 && c.y - rBase <= spec.y1) {
+            intervals = subtractHorizontalInterval(intervals, c.x - rBase, c.x + rBase);
+            if (!intervals.length) break;
+          }
+        }
+        for (const [xLo, xHi] of intervals) {
+          if (xHi - xLo >= 2) {
+            remainingRects.push({
+              x: clamp01(xLo / vw),
+              y: spec.r.y,
+              w: clamp01((xHi - xLo) / vw),
+              h: spec.r.h,
+            });
+          }
+        }
+      }
+      if (remainingRects.length > 0) {
+        next.push({ ...ann, rects: remainingRects });
+      }
+      continue;
+    }
+
+    // 5) Sticky Notes (pin circle)
+    if (ann.type === 'note' && typeof ann.x === 'number' && typeof ann.y === 'number') {
+      const center = { x: ann.x * vw, y: ann.y * vh };
+      if (perpDistToSegment(center, e0, e1) <= rBase + 14) {
         changed = true;
         continue;
       }
@@ -893,47 +1230,14 @@ export function eraseStrokes(
       continue;
     }
 
-    const dense = flattenStrokeToPts(ann.points, vw, vh, Boolean(ann.smoothed), Math.max(1.5, rBase * 0.25));
-    let touched = false;
-    for (let i = 1; i < dense.length; i++) {
-      if (segToSegDist(dense[i - 1], dense[i], e0, e1) <= hitR) {
-        touched = true;
-        break;
-      }
-    }
-    if (!touched) {
-      next.push(ann);
+    // 6) Discrete object annotations (text, redact, stamp, image, signature)
+    const objBox = getDiscreteObjectRectPt(ann, vw, vh);
+    if (objBox && segmentHitsFilledRectPt(e0, e1, objBox.minX, objBox.minY, objBox.maxX, objBox.maxY, rBase)) {
+      changed = true;
       continue;
     }
 
-    let pieces = [dense];
-    for (const c of sweepCenters) {
-      const nextPieces = [];
-      for (const poly of pieces) {
-        nextPieces.push(...subtractCircleFromPolyline(poly, c, hitR));
-      }
-      pieces = nextPieces;
-      if (!pieces.length) break;
-    }
-
-    changed = true;
-    const minDustLen = Math.max(0.4, sw * 0.2);
-    let subIdx = 0;
-    for (const poly of pieces) {
-      const len = polylineLength(poly);
-      if (len < minDustLen) continue;
-      const compact = rdpSimplifyPts(poly, 0.25);
-      const normPts = compact.map((p) => toNorm(p, vw, vh));
-      const pieceIsDot = isStrokeDot(normPts, vw, vh, sw);
-      next.push({
-        ...ann,
-        id: subIdx === 0 ? ann.id : makeSubId(ann.id, subIdx),
-        points: pieceIsDot ? [dotCenter(normPts)] : normPts,
-        isDot: pieceIsDot,
-        smoothed: false,
-      });
-      subIdx += 1;
-    }
+    next.push(ann);
   }
 
   return { annotations: next, changed };
