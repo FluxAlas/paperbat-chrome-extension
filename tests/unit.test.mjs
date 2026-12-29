@@ -253,6 +253,10 @@ test('Built dist/ bundle is 100% standalone, rebranded to AlasPDF, and CSP-compl
   assert.match(viewerCss, /\[data-tool="draw"\][^}]*cursor:\s*url\("data:image\/svg\+xml/s, 'Draw tool must use custom pencil SVG cursor');
   assert.match(viewerCss, /\[data-tool="highlight"\][^}]*cursor:\s*url\("data:image\/svg\+xml/s, 'Highlight tool must use custom highlighter SVG cursor');
   assert.match(viewerCss, /:not\(\[data-tool="select"\]\):not\(\[data-tool="select-region"\]\)[^{]*\{[^}]*pointer-events:\s*none\s*!important/s, 'Non-select tools must isolate child pointer-events & cursor');
+  // Regression check: generic non-select rule MUST NOT declare high-specificity `cursor: crosshair` that overrides Draw/Highlight/Eraser
+  const genericOverlayRule = viewerCss.match(/\.pdf-annot-overlay\[data-tool\]:not\(\[data-tool="select"\]\):not\(\[data-tool="hand"\]\)\s*\{[^}]*\}/s)?.[0] || '';
+  assert.doesNotMatch(genericOverlayRule, /cursor\s*:\s*crosshair/i, 'High-specificity generic overlay rule must NOT set cursor: crosshair (overrides Draw/Highlight/Eraser cursors!)');
+  assert.match(viewerCss, /:where\(\.pdf-annot-overlay\[data-tool\]:not\(\[data-tool="select"\]\):not\(\[data-tool="hand"\]\)\)\s*\{[^}]*cursor:\s*crosshair/s, 'Generic crosshair fallback must use zero-specificity :where()');
 
   // Verify dual Save buttons (Editable Save + Save Copy) exist in viewer.html
   assert.match(viewerHtml, /id="btn-save"/i, 'Missing default Save button');

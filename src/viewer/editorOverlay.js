@@ -30,7 +30,13 @@ import {
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const CSS_PT_TO_PX = 96 / 72;
-const HW_ERASER_MAX_PX = 122; // Stays safely under Chrome/Blink's 128px hardware cursor cap
+
+// Cute minimal tilted eraser badge (24x24 viewBox) used inside the hardware OS cursor
+const ERASER_ICON_PATHS =
+  `<path d='M14.7 4.3a2.4 2.4 0 0 1 3.4 0l2.6 2.6a2.4 2.4 0 0 1 0 3.4l-7.9 7.9a2 2 0 0 1-1.4.6H7.6a2 2 0 0 1-1.4-.6l-2.9-2.9a2.4 2.4 0 0 1 0-3.4l7.4-7.6z' fill='#ffffff' stroke='#ffffff' stroke-width='4.2' stroke-linejoin='round'/>` +
+  `<path d='M14.7 4.3a2.4 2.4 0 0 1 3.4 0l2.6 2.6a2.4 2.4 0 0 1 0 3.4l-7.9 7.9a2 2 0 0 1-1.4.6H7.6a2 2 0 0 1-1.4-.6l-2.9-2.9a2.4 2.4 0 0 1 0-3.4l7.4-7.6z' fill='#f9a8d4' stroke='#111827' stroke-width='1.9' stroke-linejoin='round'/>` +
+  `<path d='M9.6 9.4l6 6' stroke='#111827' stroke-width='1.8' stroke-linecap='round'/>` +
+  `<path d='M7.6 18.8H11.4l4.2-4.2-6-6-6.3 6.5a2.4 2.4 0 0 0 0 3.4l2.9 2.9a2 2 0 0 0 1.4.6z' fill='#ffffff' fill-opacity='0.82' stroke='#111827' stroke-width='1.7' stroke-linejoin='round'/>`;
 
 function svgEl(tag, attrs = {}) {
   const el = document.createElementNS(SVG_NS, tag);
@@ -40,28 +46,41 @@ function svgEl(tag, attrs = {}) {
   return el;
 }
 
+// Composite 0.00ms OS Hardware SVG Cursor: exact coverage circle (centered at hotspot) + cute eraser icon tucked at rim
 function buildEraserCursorDataUrl(diamPx, mode) {
-  const pad = 4;
-  const size = Math.min(126, Math.max(12, Math.round(diamPx) + pad * 2));
-  const half = size / 2;
-  const r = Math.max(2.5, Math.min(half - 2, diamPx / 2));
+  const r = Math.max(2.5, diamPx / 2);
+  const cx = Math.ceil(r + 3);
+  const cy = Math.ceil(r + 3);
+  const iconScale = 0.68;
+  const iconBox = Math.ceil(24 * iconScale); // 17px
+  const ix = Math.round(cx + r * 0.58);
+  const iy = Math.round(cy + r * 0.58);
+  const size = Math.ceil(Math.max(cx + r + 3, ix + iconBox + 1, iy + iconBox + 1));
+
   const stroke = mode === 'stroke' ? '#f59e0b' : '#e11d48';
   const fill = mode === 'stroke' ? 'rgba(245,158,11,0.14)' : 'rgba(225,29,72,0.12)';
   const dash = mode === 'stroke' ? ' stroke-dasharray="4 3"' : '';
   const centerDot = diamPx <= 20
-    ? `<circle cx="${half}" cy="${half}" r="1.2" fill="${stroke}"/>`
+    ? `<circle cx="${cx}" cy="${cy}" r="1.2" fill="${stroke}"/>`
     : '';
+
   const svg =
     `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">` +
-    `<circle cx="${half}" cy="${half}" r="${r.toFixed(1)}" fill="none" stroke="#ffffff" stroke-opacity="0.88" stroke-width="3.2"/>` +
-    `<circle cx="${half}" cy="${half}" r="${r.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="1.8"${dash}/>` +
+    `<circle cx="${cx}" cy="${cy}" r="${r.toFixed(1)}" fill="none" stroke="#ffffff" stroke-opacity="0.92" stroke-width="3.2"/>` +
+    `<circle cx="${cx}" cy="${cy}" r="${r.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="1.8"${dash}/>` +
     centerDot +
+    `<g transform="translate(${ix} ${iy}) scale(${iconScale})">${ERASER_ICON_PATHS}</g>` +
     `</svg>`;
-  const hot = Math.round(half);
   return {
-    url: `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${hot} ${hot}, crosshair`,
+    url: `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${cx} ${cy}, default`,
     size,
   };
+}
+
+// Standalone 24x24 eraser icon hardware cursor used alongside GPU-composited circle when circle exceeds OS cursor cap
+function buildEraserIconOnlyCursorUrl() {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">${ERASER_ICON_PATHS}</svg>`;
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}") 6 19, default`;
 }
 
 export class EditorOverlayManager {
@@ -1006,19 +1025,23 @@ export class EditorOverlayManager {
 
   _refreshEraserCursorCss() {
     const cssDiam = Math.max(6, Math.round(this.eraserRadius * 2 * CSS_PT_TO_PX * this.scale));
-    const key = `${cssDiam}:${this.eraserMode}`;
+    const dpr = Math.max(1, Number(window.devicePixelRatio) || 1);
+    const maxHwTotalPx = Math.max(62, Math.min(122, Math.floor(124 / dpr)));
+    const key = `${cssDiam}:${this.eraserMode}:${dpr.toFixed(2)}`;
     if (key === this._lastEraserCursorKey) return;
     this._lastEraserCursorKey = key;
 
-    if (cssDiam <= HW_ERASER_MAX_PX) {
+    const built = buildEraserCursorDataUrl(cssDiam, this.eraserMode);
+    if (built.size <= maxHwTotalPx) {
+      // Single 0.00ms OS hardware cursor containing BOTH exact coverage circle AND eraser icon!
       this._useHwEraserCursor = true;
-      const { url } = buildEraserCursorDataUrl(cssDiam, this.eraserMode);
-      this.scrollContainer.style.setProperty('--eraser-cursor', url);
+      this.scrollContainer.style.setProperty('--eraser-cursor', built.url);
       this.scrollContainer.dataset.eraserHw = '1';
       this._hideEraserCursor();
     } else {
+      // Giant diameter fallback: 0.00ms eraser icon OS cursor + GPU-composited translate3d coverage ring
       this._useHwEraserCursor = false;
-      this.scrollContainer.style.setProperty('--eraser-cursor', 'none');
+      this.scrollContainer.style.setProperty('--eraser-cursor', buildEraserIconOnlyCursorUrl());
       this.scrollContainer.dataset.eraserHw = '0';
       this._eraserHalfPx = cssDiam * 0.5;
       if (this._eraserCursor) {
