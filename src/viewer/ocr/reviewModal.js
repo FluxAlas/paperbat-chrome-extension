@@ -1,7 +1,8 @@
-// Local On-Demand OCR Studio, Model Manager & Split-View Correction Modal for AlasPDF
+// Local On-Demand OCR Studio, Hardware-Tiered Model Manager & Split-View Correction Modal for AlasPDF
 // (suggested by MKazemi).
-// 0 MB of AI models bundled! Everything downloads on demand into Cache API with progress,
-// delete cache, offline manual file import, and optional Local AI Bridge (Ollama / llama.cpp).
+// 0 MB of AI models bundled! Everything downloads strictly on demand into Cache API with progress,
+// hardware-tier recommendations (Ultra Low-End -> High-End + Workstation Local Bridge),
+// active-model switching, delete cache, scoped validated offline file import, and stale-CSP detection.
 
 import temml from 'temml';
 import {
@@ -11,9 +12,17 @@ import {
   fixVisualRtlOrder,
   ocrDocToStructuredPages,
 } from './ocrSchema.js';
-import { MODEL_PACKS, readCachedModelFile } from './modelStore.js';
+import { MODEL_PACKS, getPacksByCategory, readCachedModelFile } from './modelStore.js';
+import { HARDWARE_TIERS } from './hardwareProfile.js';
 import { buildSearchablePdf } from './searchablePdfBuilder.js';
 import { buildDocxBytes, buildMarkdownBytes } from '../localProTools.js';
+
+const BRIDGE_MODEL_PRESETS = [
+  { model: 'qwen2.5vl:3b', ram: '8GB' },
+  { model: 'qwen2.5vl:7b', ram: '16GB' },
+  { model: 'minicpm-v', ram: '16GB' },
+  { model: 'llama3.2-vision:11b', ram: '24GB+' },
+];
 
 function fmtSizeMB(bytes) {
   if (!bytes || bytes < 1024) return '0 MB';
@@ -51,10 +60,12 @@ export class OcrStudioModal {
     this._abort = null;
     this._sourcePdfForExport = null;
     this._pageImageCache = new Map(); // pageIndex -> { imageData, dataUrl }
+    this._openImportDrawers = new Set(); // packIds whose offline import drawer is expanded
   }
 
   async open({ initialTab = 'run', preloadedDoc = null, pageImages = null } = {}) {
     if (this.modal) this.close();
+    await this.ocrManager.ready();
     const tr = this.getLabels();
     const ot = tr.ocr;
     const hw = this.ocrManager.getHardwareProfile();
@@ -85,6 +96,16 @@ export class OcrStudioModal {
           <button type="button" class="tab-btn" data-ocr-tab="run" id="ocr-tab-run"></button>
           <button type="button" class="tab-btn" data-ocr-tab="review" id="ocr-tab-review"></button>
           <button type="button" class="tab-btn" data-ocr-tab="models" id="ocr-tab-models"></button>
+        </div>
+
+        <div class="math-csp-banner hidden" id="ocr-csp-banner">
+          <div class="math-banner-copy">
+            <strong id="ocr-csp-title"></strong>
+            <span id="ocr-csp-sub"></span>
+          </div>
+          <div class="math-banner-actions">
+            <button type="button" class="btn-primary" id="ocr-btn-reload-ext"></button>
+          </div>
         </div>
 
         <!-- TAB 1: RUN OCR -->
@@ -160,21 +181,22 @@ export class OcrStudioModal {
           </div>
         </div>
 
-        <!-- TAB 3: ON-DEMAND MODELS & LOCAL BRIDGE -->
+        <!-- TAB 3: HARDWARE-TIERED ON-DEMAND MODELS & LOCAL BRIDGE -->
         <div class="ocr-pane hidden" data-ocr-pane="models">
-          <div class="ocr-models-list" id="ocr-models-list"></div>
-
-          <div class="pro-card">
-            <div class="pro-card-title" id="ocr-lbl-offline-import"></div>
-            <p class="modal-desc" id="ocr-offline-hint"></p>
-            <div class="pro-row">
-              <button type="button" class="btn-ghost" id="ocr-btn-import-files"></button>
-              <input type="file" id="ocr-offline-input" multiple hidden />
-              <span class="modal-desc" id="ocr-storage-total"></span>
+          <div class="pro-card ocr-tier-bar" id="ocr-tier-bar">
+            <div class="ocr-tier-bar-top">
+              <span class="pro-card-title" id="ocr-lbl-tier"></span>
+              <div class="ocr-storage-row">
+                <span class="modal-desc" id="ocr-storage-total"></span>
+                <button type="button" class="chip-sm danger hidden" id="ocr-btn-clear-all"></button>
+              </div>
             </div>
+            <div class="ocr-tier-chips" id="ocr-tier-chips"></div>
           </div>
 
-          <div class="pro-card">
+          <div class="ocr-models-list" id="ocr-models-list"></div>
+
+          <div class="pro-card" id="ocr-bridge-card">
             <div class="pro-card-title" id="ocr-lbl-bridge"></div>
             <p class="modal-desc" id="ocr-bridge-desc"></p>
             <label class="check-row"><input type="checkbox" id="ocr-bridge-enabled" /> <span id="ocr-lbl-bridge-on"></span></label>
@@ -185,6 +207,9 @@ export class OcrStudioModal {
               </select>
               <input type="text" id="ocr-bridge-endpoint" class="text-input" dir="ltr" placeholder="http://127.0.0.1:11434" />
             </div>
+            <div class="ocr-bridge-presets" id="ocr-bridge-presets">
+              <span class="modal-desc" id="ocr-lbl-bridge-presets"></span>
+            </div>
             <div class="pro-row">
               <input type="text" id="ocr-bridge-model" class="text-input" dir="ltr" placeholder="qwen2.5vl:3b" />
               <button type="button" class="btn-ghost" id="ocr-btn-test-bridge"></button>
@@ -192,16 +217,33 @@ export class OcrStudioModal {
             </div>
             <div class="modal-desc" id="ocr-bridge-status"></div>
           </div>
+
+          <div class="pro-card">
+            <div class="pro-card-title" id="ocr-lbl-offline-import"></div>
+            <p class="modal-desc" id="ocr-offline-hint"></p>
+            <div class="pro-row">
+              <button type="button" class="btn-ghost" id="ocr-btn-import-files"></button>
+              <input type="file" id="ocr-offline-input" multiple hidden />
+            </div>
+          </div>
         </div>
       </div>
     `;
 
     // Populate localized text
+    const updateHwBadge = () => {
+      const curHw = this.ocrManager.getHardwareProfile();
+      const tierLabel = ot.tierLabels?.[curHw.hardwareTier] || curHw.hardwareTier;
+      modal.querySelector('#ocr-hw-badge').textContent = ot.hwBadge(curHw.ramGb, curHw.cores, curHw.isLowEnd, tierLabel);
+    };
     modal.querySelector('#ocr-title').textContent = ot.title;
-    modal.querySelector('#ocr-hw-badge').textContent = ot.hwBadge(hw.ramGb, hw.cores, hw.isLowEnd);
+    updateHwBadge();
     modal.querySelector('#ocr-tab-run').textContent = ot.tabRun;
     modal.querySelector('#ocr-tab-review').textContent = ot.tabReview;
     modal.querySelector('#ocr-tab-models').textContent = ot.tabModels;
+    modal.querySelector('#ocr-csp-title').textContent = ot.cspReloadTitle;
+    modal.querySelector('#ocr-csp-sub').textContent = ot.cspReloadSub;
+    modal.querySelector('#ocr-btn-reload-ext').textContent = ot.cspReloadBtn;
     modal.querySelector('#ocr-lbl-source').textContent = ot.sourceLabel;
     modal.querySelector('#ocr-src-cur').textContent = ot.sourceCurrentPage;
     modal.querySelector('#ocr-src-all').textContent = ot.sourceAllPages(this.store.pages.length);
@@ -220,20 +262,61 @@ export class OcrStudioModal {
     modal.querySelector('#ocr-rev-add-blk').textContent = ot.addBlock;
     modal.querySelector('#ocr-exp-copy').textContent = ot.copyAll;
     modal.querySelector('#ocr-exp-pdf').textContent = ot.exportSearchablePdf;
+    modal.querySelector('#ocr-lbl-tier').textContent = ot.tierSelectorLabel;
+    modal.querySelector('#ocr-btn-clear-all').textContent = ot.clearAllCacheBtn;
     modal.querySelector('#ocr-lbl-offline-import').textContent = ot.offlineImportTitle;
     modal.querySelector('#ocr-offline-hint').textContent = ot.offlineImportHint;
     modal.querySelector('#ocr-btn-import-files').textContent = ot.offlineImportBtn;
     modal.querySelector('#ocr-lbl-bridge').textContent = ot.bridgeTitle;
     modal.querySelector('#ocr-bridge-desc').textContent = ot.bridgeDesc;
     modal.querySelector('#ocr-lbl-bridge-on').textContent = ot.bridgeEnable;
+    modal.querySelector('#ocr-lbl-bridge-presets').textContent = ot.bridgePresetsLabel;
     modal.querySelector('#ocr-btn-test-bridge').textContent = ot.bridgeTest;
     modal.querySelector('#ocr-btn-save-bridge').textContent = tr.apply;
+
+    // CSP stale-manifest banner
+    const cspBanner = modal.querySelector('#ocr-csp-banner');
+    modal.querySelector('#ocr-btn-reload-ext').addEventListener('click', () => {
+      if (!this.ocrManager.reloadExtensionNow()) {
+        this.toast(ot.cspReloadManualToast, 'err');
+      }
+    });
+    const bridgeEnabledInitial = Boolean(this.ocrManager.bridgeConfig?.enabled);
+    if (!bridgeEnabledInitial) {
+      this.ocrManager.diagnoseWasmStatus().then((diag) => {
+        if (this.modal === modal && diag.status === 'stale-csp') {
+          cspBanner.classList.remove('hidden');
+        }
+      }).catch(() => {});
+    }
+
+    // Clear all caches button
+    modal.querySelector('#ocr-btn-clear-all').addEventListener('click', async () => {
+      await this.ocrManager.clearAllCaches();
+      this.toast(ot.allCacheClearedToast, 'ok');
+      await this._renderModelsPane(modal, updateHwBadge);
+    });
+
+    // Bridge quick-preset chips
+    const presetsRow = modal.querySelector('#ocr-bridge-presets');
+    const bMod = modal.querySelector('#ocr-bridge-model');
+    for (const preset of BRIDGE_MODEL_PRESETS) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'chip-sm';
+      chip.dir = 'ltr';
+      chip.textContent = `${preset.model} (${preset.ram})`;
+      chip.addEventListener('click', () => {
+        bMod.value = preset.model;
+      });
+      presetsRow.appendChild(chip);
+    }
 
     // Tab switching
     const switchTab = (tab) => {
       modal.querySelectorAll('[data-ocr-tab]').forEach((b) => b.classList.toggle('active', b.dataset.ocrTab === tab));
       modal.querySelectorAll('[data-ocr-pane]').forEach((p) => p.classList.toggle('hidden', p.dataset.ocrPane !== tab));
-      if (tab === 'models') this._renderModelsPane(modal);
+      if (tab === 'models') this._renderModelsPane(modal, updateHwBadge);
       if (tab === 'review') this._renderReviewPane(modal);
     };
     modal.querySelectorAll('[data-ocr-tab]').forEach((b) => {
@@ -269,8 +352,8 @@ export class OcrStudioModal {
 
     startBtn.addEventListener('click', async () => {
       const bridgeOn = Boolean(this.ocrManager.bridgeConfig?.enabled);
-      const packReady = await this.ocrManager.isPackReady('ppocr-fa-en');
-      if (!bridgeOn && !packReady) {
+      const readyOcrPack = bridgeOn ? 'local-bridge' : await this.ocrManager.resolveReadyPack('ocr');
+      if (!readyOcrPack) {
         this.toast(ot.downloadModelFirst, 'err');
         switchTab('models');
         return;
@@ -279,7 +362,9 @@ export class OcrStudioModal {
       const srcMode = modal.querySelector('input[name="ocr-src"]:checked')?.value || 'current';
       const lang = modal.querySelector('#ocr-lang-select').value || 'fa+en';
       const autoMath = modal.querySelector('#ocr-auto-math').checked;
-      const mathReady = autoMath && (bridgeOn || (await this.ocrManager.isPackReady('texo-math')));
+      const readyMathPack = autoMath
+        ? (bridgeOn ? 'local-bridge' : await this.ocrManager.resolveReadyPack('math'))
+        : null;
 
       this._abort = new AbortController();
       startBtn.disabled = true;
@@ -304,10 +389,11 @@ export class OcrStudioModal {
             const { imageData, dataUrl, widthPt, heightPt } = await decodeImageFileToRgba(pickedImages[i], hwProf.maxImageDim);
             const res = await this.ocrManager.recognizePageImage(imageData, {
               lang,
+              packId: bridgeOn ? null : readyOcrPack,
               base64Png: bridgeOn ? dataUrl : null,
               signal: this._abort.signal,
             });
-            const blocks = await this._maybeRefineMathBlocks(res.blocks, imageData, mathReady, bridgeOn);
+            const blocks = await this._maybeRefineMathBlocks(res.blocks, imageData, readyMathPack, bridgeOn);
             this._pageImageCache.set(i, { imageData, dataUrl });
             ocrPages.push({ pageIndex: i, width: widthPt, height: heightPt, imageDataUrl: dataUrl, blocks });
           }
@@ -327,10 +413,11 @@ export class OcrStudioModal {
             if (!rendered) continue;
             const res = await this.ocrManager.recognizePageImage(rendered.imageData, {
               lang,
+              packId: bridgeOn ? null : readyOcrPack,
               base64Png: bridgeOn ? rendered.dataUrl : null,
               signal: this._abort.signal,
             });
-            const blocks = await this._maybeRefineMathBlocks(res.blocks, rendered.imageData, mathReady, bridgeOn);
+            const blocks = await this._maybeRefineMathBlocks(res.blocks, rendered.imageData, readyMathPack, bridgeOn);
             this._pageImageCache.set(k, { imageData: rendered.imageData, dataUrl: rendered.dataUrl });
             ocrPages.push({
               pageIndex: pIdx,
@@ -346,7 +433,7 @@ export class OcrStudioModal {
           this.ocrDoc = createOcrDocument({
             title: this.getFileName?.() || 'OCR Document',
             pages: ocrPages,
-            engine: bridgeOn ? 'local-bridge' : 'ppocr',
+            engine: readyOcrPack,
           });
           this.activePageIdx = 0;
           this.selectedBlockId = null;
@@ -355,7 +442,10 @@ export class OcrStudioModal {
           switchTab('review');
         }
       } catch (err) {
-        if (!this._abort?.signal?.aborted) {
+        if (err?.code === 'WASM_CSP_RELOAD_REQUIRED') {
+          cspBanner.classList.remove('hidden');
+          this.toast(ot.cspReloadTitle, 'err');
+        } else if (!this._abort?.signal?.aborted) {
           this.toast(err?.message || 'OCR failed', 'err');
         }
       } finally {
@@ -443,7 +533,13 @@ export class OcrStudioModal {
       const btn = modal.querySelector('#ocr-exp-pdf');
       btn.disabled = true;
       try {
-        const fontBytes = await readCachedModelFile('ppocr-fa-en', 'font_fa');
+        const activeOcr = this.ocrManager.getActiveOcrPackId();
+        const fontCandidates = [activeOcr, 'ppocr-fa-en', 'ppocr-fa-lite', 'ppocr-v5-pro'];
+        let fontBytes = null;
+        for (const packId of fontCandidates) {
+          fontBytes = await readCachedModelFile(packId, 'font_fa');
+          if (fontBytes) break;
+        }
         const pdfBytes = await buildSearchablePdf({
           ocrDoc: this.ocrDoc,
           sourcePdfBytes: this._sourcePdfForExport,
@@ -459,26 +555,20 @@ export class OcrStudioModal {
       }
     });
 
-    // Offline file import
+    // Global Offline file import (auto-matches across packs)
     const offInput = modal.querySelector('#ocr-offline-input');
     modal.querySelector('#ocr-btn-import-files').addEventListener('click', () => offInput.click());
     offInput.addEventListener('change', async () => {
       const res = await this.ocrManager.importOfflineFiles(offInput.files);
       offInput.value = '';
-      if (res.imported.length) {
-        this.toast(ot.importedCountToast(res.imported.length), 'ok');
-      }
-      if (res.unmatched.length) {
-        this.toast(`${ot.unmatchedFiles}: ${res.unmatched.join(', ')}`, 'err');
-      }
-      await this._renderModelsPane(modal);
+      this._reportImportResult(res, ot);
+      await this._renderModelsPane(modal, updateHwBadge);
     });
 
     // Local AI Bridge settings
     const bEn = modal.querySelector('#ocr-bridge-enabled');
     const bProv = modal.querySelector('#ocr-bridge-provider');
     const bEp = modal.querySelector('#ocr-bridge-endpoint');
-    const bMod = modal.querySelector('#ocr-bridge-model');
     const bStatus = modal.querySelector('#ocr-bridge-status');
     const cfg = this.ocrManager.bridgeConfig;
     bEn.checked = Boolean(cfg.enabled);
@@ -527,116 +617,331 @@ export class OcrStudioModal {
     switchTab(initialTab);
   }
 
-  async _maybeRefineMathBlocks(blocks, imageData, mathReady, bridgeOn) {
-    if (!mathReady || !blocks?.length) return blocks;
+  _reportImportResult(res, ot) {
+    if (res.imported?.length) {
+      this.toast(ot.importedCountToast(res.imported.length), 'ok');
+    }
+    if (res.rejected?.length) {
+      const detail = res.rejected.map((r) => `${r.name}: ${r.reason}`).join(' | ');
+      this.toast(`${ot.rejectedFiles}: ${detail}`, 'err');
+    }
+    if (res.unmatched?.length) {
+      this.toast(`${ot.unmatchedFiles}: ${res.unmatched.join(', ')}`, 'err');
+    }
+  }
+
+  async _maybeRefineMathBlocks(blocks, imageData, readyMathPack, bridgeOn) {
+    if (!readyMathPack || !blocks?.length) return blocks;
     const out = [];
     for (const b of blocks) {
       if (b.type === 'math') {
         try {
           const crop = cropImageDataClient(imageData, b.bbox);
           const mRes = await this.ocrManager.recognizeMathImage(crop.imageData, {
+            packId: bridgeOn ? null : readyMathPack,
             base64Png: bridgeOn ? crop.dataUrl : null,
           });
           if (mRes?.latex) {
             out.push({ ...b, latex: mRes.latex, text: mRes.latex, confidence: Math.max(b.confidence, mRes.confidence || 0.85) });
             continue;
           }
-        } catch {}
+        } catch (err) {
+          if (err?.code === 'WASM_CSP_RELOAD_REQUIRED') throw err;
+        }
       }
       out.push(b);
     }
     return out;
   }
 
-  async _renderModelsPane(modal) {
+  async _renderModelsPane(modal, updateHwBadge = null) {
     const tr = this.getLabels();
     const ot = tr.ocr;
     const list = modal.querySelector('#ocr-models-list');
+    const tierChips = modal.querySelector('#ocr-tier-chips');
     const storageLbl = modal.querySelector('#ocr-storage-total');
+    const clearAllBtn = modal.querySelector('#ocr-btn-clear-all');
     if (!list) return;
 
+    if (updateHwBadge) updateHwBadge();
+    const hw = this.ocrManager.getHardwareProfile();
+    const tierOverride = this.ocrManager.getTierOverride();
+    const activeOcrId = this.ocrManager.getActiveOcrPackId();
+    const activeMathId = this.ocrManager.getActiveMathPackId();
+
+    // Render 5-tier selector chips (+ Auto)
+    if (tierChips) {
+      tierChips.textContent = '';
+      for (const tierKey of ['auto', ...HARDWARE_TIERS]) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = `chip-sm${tierOverride === tierKey ? ' active' : ''}`;
+        b.textContent = ot.tierLabels?.[tierKey] || tierKey;
+        b.addEventListener('click', async () => {
+          await this.ocrManager.setTierOverride(tierKey);
+          if (tierKey === 'workstation') {
+            modal.querySelector('#ocr-bridge-card')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }
+          await this._renderModelsPane(modal, updateHwBadge);
+        });
+        tierChips.appendChild(b);
+      }
+    }
+
     const statuses = await this.ocrManager.getModelsStatus();
+    const rtStatus = statuses['ort-runtime'];
     const totalBytes = Object.values(statuses).reduce((s, st) => s + (st.cachedBytes || 0), 0);
     storageLbl.textContent = `${ot.storageUsed}: ${fmtSizeMB(totalBytes)}`;
+    clearAllBtn?.classList.toggle('hidden', totalBytes <= 0);
 
     list.textContent = '';
-    const packs = [
-      { id: 'ppocr-fa-en', title: ot.packOcrTitle, desc: ot.packOcrDesc },
-      { id: 'texo-math', title: ot.packMathTitle, desc: ot.packMathDesc },
+
+    const sections = [
+      { category: 'ocr', title: ot.sectionOcrTitle, packs: getPacksByCategory('ocr'), activeId: activeOcrId, recId: hw.recommendedPack },
+      { category: 'math', title: ot.sectionMathTitle, packs: getPacksByCategory('math'), activeId: activeMathId, recId: hw.recommendedMathPack },
     ];
 
-    for (const spec of packs) {
-      const pack = MODEL_PACKS[spec.id];
-      const st = statuses[spec.id];
-      const rt = statuses['ort-runtime'];
-      const ready = Boolean(st?.installed && rt?.installed);
+    for (const sec of sections) {
+      const heading = document.createElement('div');
+      heading.className = 'ocr-tier-section-title';
+      heading.textContent = sec.title;
+      list.appendChild(heading);
 
-      const card = document.createElement('div');
-      card.className = 'pro-card ocr-model-card';
-      card.innerHTML = `
-        <div class="ocr-model-head">
-          <div>
-            <div class="pro-card-title">${spec.title}</div>
-            <div class="modal-desc">${spec.desc}</div>
-          </div>
-          <span class="badge-pill ${ready ? 'ok' : ''}">${ready ? ot.installedBadge : `~${pack.approxSizeMB} MB`}</span>
-        </div>
-        <div class="progress-track hidden"><div class="progress-fill" style="width:0%"></div></div>
-        <div class="progress-meta hidden"></div>
-        <div class="ocr-model-actions"></div>
-      `;
+      for (const pack of sec.packs) {
+        const st = statuses[pack.id];
+        const ready = Boolean(st?.installed && rtStatus?.installed);
+        const isActive = pack.id === sec.activeId && ready;
+        const isRec = pack.id === sec.recId;
+        const tierLabel = ot.tierLabels?.[pack.tier] || pack.tier;
 
-      const progWrap = card.querySelector('.progress-track');
-      const progFill = card.querySelector('.progress-fill');
-      const progMeta = card.querySelector('.progress-meta');
-      const acts = card.querySelector('.ocr-model-actions');
+        const card = document.createElement('div');
+        card.className = `pro-card ocr-model-card${isActive ? ' is-active' : ''}`;
+        card.dataset.packId = pack.id;
 
-      if (!ready) {
-        const dlBtn = document.createElement('button');
-        dlBtn.type = 'button';
-        dlBtn.className = 'btn-primary';
-        dlBtn.textContent = ot.downloadPackBtn;
-        let aborter = null;
-        dlBtn.addEventListener('click', async () => {
-          if (aborter) {
-            aborter.abort();
-            return;
+        const head = document.createElement('div');
+        head.className = 'ocr-model-head';
+
+        const left = document.createElement('div');
+        const titleRow = document.createElement('div');
+        titleRow.className = 'ocr-model-title-row';
+
+        const titleEl = document.createElement('span');
+        titleEl.className = 'pro-card-title';
+        titleEl.textContent = ot.packNames?.[pack.id] || pack.id;
+        titleRow.appendChild(titleEl);
+
+        const tierPill = document.createElement('span');
+        tierPill.className = 'tier-pill';
+        tierPill.dataset.tier = pack.tier;
+        tierPill.textContent = tierLabel;
+        titleRow.appendChild(tierPill);
+
+        if (isRec) {
+          const recPill = document.createElement('span');
+          recPill.className = 'badge-pill warn';
+          recPill.textContent = `★ ${ot.recommendedBadge}`;
+          titleRow.appendChild(recPill);
+        }
+        if (isActive) {
+          const actPill = document.createElement('span');
+          actPill.className = 'badge-pill ok';
+          actPill.textContent = ot.activeBadge;
+          titleRow.appendChild(actPill);
+        }
+
+        const descEl = document.createElement('div');
+        descEl.className = 'modal-desc';
+        descEl.textContent = ot.packDescs?.[pack.id] || '';
+
+        const metaEl = document.createElement('div');
+        metaEl.className = 'ocr-model-meta';
+        metaEl.textContent = `~${pack.approxSizeMB} MB · ~${pack.estRamMB} MB RAM`;
+
+        left.append(titleRow, descEl, metaEl);
+
+        const statusBadge = document.createElement('span');
+        statusBadge.className = `badge-pill ${ready ? 'ok' : st?.partial ? 'warn' : ''}`;
+        statusBadge.textContent = ready
+          ? ot.installedBadge
+          : st?.partial
+            ? ot.partialBadge
+            : `~${pack.approxSizeMB} MB`;
+
+        head.append(left, statusBadge);
+
+        const progWrap = document.createElement('div');
+        progWrap.className = 'progress-track hidden';
+        const progFill = document.createElement('div');
+        progFill.className = 'progress-fill';
+        progFill.style.width = '0%';
+        progWrap.appendChild(progFill);
+
+        const progMeta = document.createElement('div');
+        progMeta.className = 'progress-meta hidden';
+
+        const acts = document.createElement('div');
+        acts.className = 'ocr-model-actions';
+
+        if (!ready) {
+          const dlBtn = document.createElement('button');
+          dlBtn.type = 'button';
+          dlBtn.className = 'btn-primary';
+          dlBtn.textContent = ot.downloadPackBtn;
+          let aborter = null;
+          dlBtn.addEventListener('click', async () => {
+            if (aborter) {
+              aborter.abort();
+              return;
+            }
+            aborter = new AbortController();
+            dlBtn.textContent = tr.cancel;
+            progWrap.classList.remove('hidden');
+            progMeta.classList.remove('hidden');
+            try {
+              await this.ocrManager.downloadPack(pack.id, {
+                signal: aborter.signal,
+                onProgress: (p) => {
+                  progFill.style.width = `${p.percent}%`;
+                  progMeta.textContent = `${p.filename} — ${p.percent}% (${fmtSizeMB(p.loadedBytes)} / ${fmtSizeMB(Math.max(p.totalBytes, p.loadedBytes))})`;
+                },
+              });
+              this.toast(ot.packDownloadedToast, 'ok');
+            } catch (err) {
+              if (!aborter.signal.aborted) this.toast(err?.message || 'Download error', 'err');
+            } finally {
+              aborter = null;
+              await this._renderModelsPane(modal, updateHwBadge);
+            }
+          });
+          acts.appendChild(dlBtn);
+        } else if (!isActive) {
+          const useBtn = document.createElement('button');
+          useBtn.type = 'button';
+          useBtn.className = 'btn-primary';
+          useBtn.textContent = ot.useModelBtn;
+          useBtn.addEventListener('click', async () => {
+            await this.ocrManager.setActivePack(pack.category, pack.id);
+            this.toast(ot.packActivatedToast, 'ok');
+            await this._renderModelsPane(modal, updateHwBadge);
+          });
+          acts.appendChild(useBtn);
+        }
+
+        // Scoped Import Local Files drawer toggle
+        const drawer = document.createElement('div');
+        drawer.className = `ocr-import-drawer${this._openImportDrawers.has(pack.id) ? '' : ' hidden'}`;
+
+        const importToggleBtn = document.createElement('button');
+        importToggleBtn.type = 'button';
+        importToggleBtn.className = 'btn-ghost';
+        importToggleBtn.textContent = ot.importForPackBtn;
+        importToggleBtn.addEventListener('click', () => {
+          if (this._openImportDrawers.has(pack.id)) {
+            this._openImportDrawers.delete(pack.id);
+            drawer.classList.add('hidden');
+          } else {
+            this._openImportDrawers.add(pack.id);
+            drawer.classList.remove('hidden');
           }
-          aborter = new AbortController();
-          dlBtn.textContent = tr.cancel;
-          progWrap.classList.remove('hidden');
-          progMeta.classList.remove('hidden');
-          try {
-            await this.ocrManager.downloadPack(spec.id, {
-              signal: aborter.signal,
-              onProgress: (p) => {
-                progFill.style.width = `${p.percent}%`;
-                progMeta.textContent = `${p.filename} — ${p.percent}% (${fmtSizeMB(p.loadedBytes)} / ${fmtSizeMB(Math.max(p.totalBytes, p.loadedBytes))})`;
-              },
+        });
+        acts.appendChild(importToggleBtn);
+
+        if (ready || st?.partial) {
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'btn-danger';
+          delBtn.textContent = `${ot.deleteCacheBtn} (${fmtSizeMB(st.cachedBytes)})`;
+          delBtn.addEventListener('click', async () => {
+            await this.ocrManager.deletePack(pack.id);
+            this.toast(ot.cacheDeletedToast, 'ok');
+            await this._renderModelsPane(modal, updateHwBadge);
+          });
+          acts.appendChild(delBtn);
+        }
+
+        // Populate scoped file-slot import drawer
+        const slotSpecs = pack.files.map((f) => ({ packId: pack.id, spec: f, st: st?.files?.[f.key] }));
+        if (!rtStatus?.installed) {
+          for (const rf of MODEL_PACKS['ort-runtime'].files) {
+            slotSpecs.push({ packId: 'ort-runtime', spec: rf, st: rtStatus?.files?.[rf.key] });
+          }
+        }
+        for (const entry of slotSpecs) {
+          const row = document.createElement('div');
+          row.className = 'ocr-slot-row';
+
+          const nameSpan = document.createElement('span');
+          nameSpan.className = 'ocr-slot-name';
+          nameSpan.dir = 'ltr';
+          nameSpan.textContent = entry.spec.filename;
+
+          const stSpan = document.createElement('span');
+          stSpan.className = `ocr-slot-status${entry.st?.installed ? ' ok' : ''}`;
+          stSpan.textContent = entry.st?.installed
+            ? `✓ ${fmtSizeMB(entry.st.size)}`
+            : entry.spec.optional
+              ? ot.optionalFile
+              : ot.missingFile;
+
+          const slotActs = document.createElement('div');
+          slotActs.className = 'ocr-slot-actions';
+
+          if (entry.spec.urls?.[0]) {
+            const link = document.createElement('a');
+            link.href = entry.spec.urls[0];
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.className = 'chip-sm';
+            link.textContent = ot.downloadLinkLabel;
+            slotActs.appendChild(link);
+          }
+
+          const pickInput = document.createElement('input');
+          pickInput.type = 'file';
+          pickInput.hidden = true;
+          pickInput.addEventListener('change', async () => {
+            if (!pickInput.files?.length) return;
+            const res = await this.ocrManager.importOfflineFiles(pickInput.files, {
+              targetPackId: entry.packId,
+              targetFileKey: entry.spec.key,
             });
-            this.toast(ot.packDownloadedToast, 'ok');
-          } catch (err) {
-            if (!aborter.signal.aborted) this.toast(err?.message || 'Download error', 'err');
-          } finally {
-            aborter = null;
-            await this._renderModelsPane(modal);
-          }
-        });
-        acts.appendChild(dlBtn);
-      } else {
-        const delBtn = document.createElement('button');
-        delBtn.type = 'button';
-        delBtn.className = 'btn-danger';
-        delBtn.textContent = `${ot.deleteCacheBtn} (${fmtSizeMB(st.cachedBytes)})`;
-        delBtn.addEventListener('click', async () => {
-          await this.ocrManager.deletePack(spec.id);
-          this.toast(ot.cacheDeletedToast, 'ok');
-          await this._renderModelsPane(modal);
-        });
-        acts.appendChild(delBtn);
-      }
+            pickInput.value = '';
+            this._reportImportResult(res, ot);
+            await this._renderModelsPane(modal, updateHwBadge);
+          });
 
-      list.appendChild(card);
+          const pickBtn = document.createElement('button');
+          pickBtn.type = 'button';
+          pickBtn.className = 'chip-sm';
+          pickBtn.textContent = ot.pickFileBtn;
+          pickBtn.addEventListener('click', () => pickInput.click());
+
+          slotActs.append(pickBtn, pickInput);
+          row.append(nameSpan, stSpan, slotActs);
+          drawer.appendChild(row);
+        }
+
+        const multiInput = document.createElement('input');
+        multiInput.type = 'file';
+        multiInput.multiple = true;
+        multiInput.hidden = true;
+        multiInput.addEventListener('change', async () => {
+          if (!multiInput.files?.length) return;
+          const res = await this.ocrManager.importOfflineFiles(multiInput.files, { targetPackId: pack.id });
+          multiInput.value = '';
+          this._reportImportResult(res, ot);
+          await this._renderModelsPane(modal, updateHwBadge);
+        });
+        const multiBtn = document.createElement('button');
+        multiBtn.type = 'button';
+        multiBtn.className = 'btn-ghost';
+        multiBtn.textContent = ot.importMultiForPackBtn;
+        multiBtn.addEventListener('click', () => multiInput.click());
+        drawer.append(multiBtn, multiInput);
+
+        card.append(head, progWrap, progMeta, acts, drawer);
+        list.appendChild(card);
+      }
     }
   }
 
@@ -667,7 +972,6 @@ export class OcrStudioModal {
     if (page.imageDataUrl) stageImg.src = page.imageDataUrl;
     else stageImg.removeAttribute('src');
 
-    // Render visual confidence boxes on left image
     for (const blk of page.blocks) {
       const box = document.createElement('div');
       const isLow = blk.confidence < 0.8;
@@ -686,7 +990,6 @@ export class OcrStudioModal {
       boxLayer.appendChild(box);
     }
 
-    // Render editable block cards on right
     for (let idx = 0; idx < page.blocks.length; idx++) {
       const blk = page.blocks[idx];
       const card = document.createElement('div');
@@ -737,8 +1040,9 @@ export class OcrStudioModal {
       reMathBtn.addEventListener('click', async () => {
         const imgEntry = this._pageImageCache.get(this.activePageIdx);
         if (!imgEntry?.imageData) return;
-        const ready = this.ocrManager.bridgeConfig?.enabled || (await this.ocrManager.isPackReady('texo-math'));
-        if (!ready) {
+        const bridgeOn = Boolean(this.ocrManager.bridgeConfig?.enabled);
+        const readyMathPack = bridgeOn ? 'local-bridge' : await this.ocrManager.resolveReadyPack('math');
+        if (!readyMathPack) {
           this.toast(ot.downloadMathFirst, 'err');
           return;
         }
@@ -746,7 +1050,8 @@ export class OcrStudioModal {
         try {
           const crop = cropImageDataClient(imgEntry.imageData, blk.bbox);
           const res = await this.ocrManager.recognizeMathImage(crop.imageData, {
-            base64Png: this.ocrManager.bridgeConfig?.enabled ? crop.dataUrl : null,
+            packId: bridgeOn ? null : readyMathPack,
+            base64Png: bridgeOn ? crop.dataUrl : null,
           });
           if (res?.latex) {
             blk.type = 'math';
@@ -757,7 +1062,12 @@ export class OcrStudioModal {
             this._renderReviewPane(modal);
           }
         } catch (err) {
-          this.toast(err?.message || 'Math OCR error', 'err');
+          if (err?.code === 'WASM_CSP_RELOAD_REQUIRED') {
+            modal.querySelector('#ocr-csp-banner')?.classList.remove('hidden');
+            this.toast(ot.cspReloadTitle, 'err');
+          } else {
+            this.toast(err?.message || 'Math OCR error', 'err');
+          }
         } finally {
           reMathBtn.disabled = false;
         }

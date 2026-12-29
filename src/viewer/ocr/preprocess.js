@@ -1,5 +1,5 @@
 // Zero-Dependency TypedArray Image Preprocessing & Postprocessing for Local OCR & Math ONNX.
-// Works seamlessly inside both Web Workers (no DOM) and Node.js unit tests.
+// Works seamlessly inside Web Workers, Sandboxed Iframes, and Node.js unit tests.
 
 export const UNIMERNET_MEAN = 0.7931;
 export const UNIMERNET_STD = 0.1738;
@@ -66,11 +66,9 @@ export function cropRgba(src, srcW, srcH, x, y, w, h) {
 
 /**
  * Light illumination / contrast normalization for uneven phone-camera page scans.
- * Preserves sharp strokes while lifting shadows cleanly.
  */
 export function normalizePageIllumination(rgba, width, height) {
   const out = new Uint8ClampedArray(rgba.length);
-  // Sample luminance percentiles for fast adaptive white-point stretch
   const hist = new Uint32Array(256);
   const step = Math.max(1, Math.floor((width * height) / 40000));
   for (let i = 0; i < width * height; i += step) {
@@ -108,21 +106,19 @@ export function normalizePageIllumination(rgba, width, height) {
 
 /**
  * Prepares NCHW Float32 tensor [1, 3, H, W] for PP-OCR DBNet text detector.
- * Scales so max side <= maxSide and dimensions are multiples of 32.
  */
 export function preparePpocrDetTensor(rgba, width, height, maxSide = 960) {
   let ratio = 1.0;
   if (Math.max(width, height) > maxSide) {
     ratio = maxSide / Math.max(width, height);
   }
-  let resizeH = Math.max(32, Math.round((height * ratio) / 32) * 32);
-  let resizeW = Math.max(32, Math.round((width * ratio) / 32) * 32);
+  const resizeH = Math.max(32, Math.round((height * ratio) / 32) * 32);
+  const resizeW = Math.max(32, Math.round((width * ratio) / 32) * 32);
 
   const resized = resizeRgbaBilinear(rgba, width, height, resizeW, resizeH);
   const plane = resizeW * resizeH;
   const tensor = new Float32Array(3 * plane);
 
-  // PaddleOCR DBNet uses BGR or RGB with ImageNet normalization
   for (let i = 0; i < plane; i++) {
     const p = i * 4;
     const r = resized[p] / 255;
@@ -183,7 +179,6 @@ export function extractBoxesFromDbMap(probMap, mapW, mapH, {
         if (cy < minY) minY = cy;
         if (cy > maxY) maxY = cy;
 
-        // 4-neighbor BFS
         if (cx > 0 && !visited[idx - 1] && probMap[idx - 1] >= thresh) { visited[idx - 1] = 1; queue[tail++] = idx - 1; }
         if (cx + 1 < mapW && !visited[idx + 1] && probMap[idx + 1] >= thresh) { visited[idx + 1] = 1; queue[tail++] = idx + 1; }
         if (cy > 0 && !visited[idx - mapW] && probMap[idx - mapW] >= thresh) { visited[idx - mapW] = 1; queue[tail++] = idx - mapW; }
@@ -195,7 +190,6 @@ export function extractBoxesFromDbMap(probMap, mapW, mapH, {
       const score = probSum / Math.max(1, count);
       if (bw < minBoxPx || bh < minBoxPx || score < boxThresh) continue;
 
-      // DBNet unclip expansion: d = area * unclipRatio / perimeter
       const area = bw * bh;
       const perim = 2 * (bw + bh);
       const pad = Math.min(Math.max(2, (area * unclipRatio) / Math.max(1, perim) * 0.48), Math.max(bw, bh) * 0.45);
@@ -227,13 +221,12 @@ export function preparePpocrRecTensor(rgba, width, height, { targetH = 32, maxW 
   const resized = resizeRgbaBilinear(rgba, width, height, resizedW, targetH);
 
   const plane = targetH * paddedW;
-  const tensor = new Float32Array(3 * plane); // zero-padded on right (0 == normalized mid-gray)
+  const tensor = new Float32Array(3 * plane);
 
   for (let y = 0; y < targetH; y++) {
     for (let x = 0; x < resizedW; x++) {
       const p = (y * resizedW + x) * 4;
       const idx = y * paddedW + x;
-      // PP-OCR rec normalization: (pixel / 255 - 0.5) / 0.5 in BGR order
       tensor[idx]             = (resized[p + 2] / 255 - 0.5) / 0.5;
       tensor[plane + idx]     = (resized[p + 1] / 255 - 0.5) / 0.5;
       tensor[2 * plane + idx] = (resized[p] / 255 - 0.5) / 0.5;
@@ -247,31 +240,51 @@ export function preparePpocrRecTensor(rgba, width, height, { targetH = 32, maxW 
 }
 
 /**
- * Exact JavaScript port of `alephpi/Texo` EvalMERImageProcessor:
- * 1) Composite transparent backgrounds onto white (#FFFFFF)
- * 2) Min-max grayscale stretch + crop_margin (ink pixels < 200)
- * 3) Aspect-preserving resize to fit 384x384 + centered BLACK padding (0,0,0)
- * 4) Grayscale luminance replicated to 3 channels + UniMERNet normalization (mean=0.7931, std=0.1738)
- * Returns Float32Array [1, 3, 384, 384] ready for FormulaNet `encoder_model.onnx` (`pixel_values`).
+ * Unified vision tensor preprocessor supporting ALL Math-to-LaTeX ONNX architectures:
+ * - FormulaNet / Texo (`unimernet`): 384x384, grayscale-replicated, black pad (0), mean=0.7931, std=0.1738
+ * - Pix2Text MFR 1.5 (`pix2text`):   384x384, white pad (255), mean=[0.5,0.5,0.5], std=[0.5,0.5,0.5]
+ * - Texify / Donut (`donut`):        420x420, white pad (255), ImageNet mean/std
  */
-export function prepareTexoMathTensor(rgba, width, height, size = 384) {
-  // 1) Flatten alpha onto white background & compute grayscale
+export function prepareMathVisionTensor(rgba, width, height, {
+  size = 384,
+  mean = [UNIMERNET_MEAN, UNIMERNET_MEAN, UNIMERNET_MEAN],
+  std = [UNIMERNET_STD, UNIMERNET_STD, UNIMERNET_STD],
+  padColor = 0,
+  grayscale = true,
+  marginPad = 6,
+} = {}) {
+  const meanArr = Array.isArray(mean) ? mean : [mean, mean, mean];
+  const stdArr = Array.isArray(std) ? std : [std, std, std];
+
+  // 1) Flatten alpha onto white background & compute luminance for tight ink crop
+  const flatRgb = new Uint8ClampedArray(width * height * 4);
   const gray = new Uint8Array(width * height);
   let minVal = 255;
   let maxVal = 0;
+
   for (let i = 0; i < width * height; i++) {
     const p = i * 4;
     const a = rgba[p + 3] / 255;
-    const r = rgba[p] * a + 255 * (1 - a);
-    const g = rgba[p + 1] * a + 255 * (1 - a);
-    const b = rgba[p + 2] * a + 255 * (1 - a);
+    const r = Math.round(rgba[p] * a + 255 * (1 - a));
+    const g = Math.round(rgba[p + 1] * a + 255 * (1 - a));
+    const b = Math.round(rgba[p + 2] * a + 255 * (1 - a));
     const lum = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
     gray[i] = lum;
+    if (grayscale) {
+      flatRgb[p] = lum;
+      flatRgb[p + 1] = lum;
+      flatRgb[p + 2] = lum;
+    } else {
+      flatRgb[p] = r;
+      flatRgb[p + 1] = g;
+      flatRgb[p + 2] = b;
+    }
+    flatRgb[p + 3] = 255;
     if (lum < minVal) minVal = lum;
     if (lum > maxVal) maxVal = lum;
   }
 
-  // 2) crop_margin: find bounding box of stretched pixels < 200
+  // 2) crop_margin: find tight bounding box of min-max stretched ink pixels < 200
   let minX = width, minY = height, maxX = -1, maxY = -1;
   if (maxVal > minVal) {
     const inv = 255 / (maxVal - minVal);
@@ -289,54 +302,43 @@ export function prepareTexoMathTensor(rgba, width, height, size = 384) {
     }
   }
 
-  // Add subtle 4px white margin around tight ink bbox for clean edge recognition
   let cropX = 0, cropY = 0, cropW = width, cropH = height;
   if (maxX >= minX && maxY >= minY) {
-    const pad = 4;
+    const pad = Math.max(4, Math.min(24, marginPad));
     cropX = Math.max(0, minX - pad);
     cropY = Math.max(0, minY - pad);
     cropW = Math.min(width - cropX, (maxX - minX + 1) + pad * 2);
     cropH = Math.min(height - cropY, (maxY - minY + 1) + pad * 2);
   }
 
-  // Build white-flattened RGBA cropped buffer
-  const croppedRgba = new Uint8ClampedArray(cropW * cropH * 4);
-  for (let y = 0; y < cropH; y++) {
-    for (let x = 0; x < cropW; x++) {
-      const lum = gray[(cropY + y) * width + (cropX + x)];
-      const di = (y * cropW + x) * 4;
-      croppedRgba[di] = lum;
-      croppedRgba[di + 1] = lum;
-      croppedRgba[di + 2] = lum;
-      croppedRgba[di + 3] = 255;
-    }
-  }
+  const cropped = cropRgba(flatRgb, width, height, cropX, cropY, cropW, cropH);
 
-  // 3) Aspect-preserving resize so longest side fits `size`, centered on black (0) background
-  const scale = size / Math.max(cropW, cropH);
-  const dstW = Math.max(1, Math.min(size, Math.round(cropW * scale)));
-  const dstH = Math.max(1, Math.min(size, Math.round(cropH * scale)));
-  const resized = resizeRgbaBilinear(croppedRgba, cropW, cropH, dstW, dstH);
+  // 3) Aspect-preserving resize to fit `size x size`
+  const scale = size / Math.max(cropped.width, cropped.height);
+  const dstW = Math.max(1, Math.min(size, Math.round(cropped.width * scale)));
+  const dstH = Math.max(1, Math.min(size, Math.round(cropped.height * scale)));
+  const resized = resizeRgbaBilinear(cropped.data, cropped.width, cropped.height, dstW, dstH);
 
   const padLeft = Math.floor((size - dstW) / 2);
   const padTop = Math.floor((size - dstH) / 2);
 
-  // 4) Replicate normalized grayscale across 3 channels [1, 3, size, size]
+  // 4) Build NCHW Float32 tensor [1, 3, size, size] with exact per-channel pad fill & normalization
   const plane = size * size;
   const tensor = new Float32Array(3 * plane);
-  const blackNorm = (0 - UNIMERNET_MEAN) / UNIMERNET_STD;
-  tensor.fill(blackNorm);
+  const padNorm = padColor / 255;
+  tensor.fill((padNorm - meanArr[0]) / stdArr[0], 0, plane);
+  tensor.fill((padNorm - meanArr[1]) / stdArr[1], plane, 2 * plane);
+  tensor.fill((padNorm - meanArr[2]) / stdArr[2], 2 * plane, 3 * plane);
 
   for (let y = 0; y < dstH; y++) {
     const outRow = (y + padTop) * size;
     const srcRow = y * dstW;
     for (let x = 0; x < dstW; x++) {
-      const g = resized[(srcRow + x) * 4] / 255;
-      const val = (g - UNIMERNET_MEAN) / UNIMERNET_STD;
+      const sp = (srcRow + x) * 4;
       const idx = outRow + (x + padLeft);
-      tensor[idx] = val;
-      tensor[plane + idx] = val;
-      tensor[2 * plane + idx] = val;
+      tensor[idx]             = (resized[sp] / 255 - meanArr[0]) / stdArr[0];
+      tensor[plane + idx]     = (resized[sp + 1] / 255 - meanArr[1]) / stdArr[1];
+      tensor[2 * plane + idx] = (resized[sp + 2] / 255 - meanArr[2]) / stdArr[2];
     }
   }
 
@@ -346,4 +348,18 @@ export function prepareTexoMathTensor(rgba, width, height, size = 384) {
     cropBox: { x: cropX / width, y: cropY / height, w: cropW / width, h: cropH / height },
     empty: maxX < minX,
   };
+}
+
+/**
+ * Exact JavaScript port of `alephpi/Texo` EvalMERImageProcessor (backwards-compatible export).
+ */
+export function prepareTexoMathTensor(rgba, width, height, size = 384) {
+  return prepareMathVisionTensor(rgba, width, height, {
+    size,
+    mean: [UNIMERNET_MEAN, UNIMERNET_MEAN, UNIMERNET_MEAN],
+    std: [UNIMERNET_STD, UNIMERNET_STD, UNIMERNET_STD],
+    padColor: 0,
+    grayscale: true,
+    marginPad: 4,
+  });
 }

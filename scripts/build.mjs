@@ -7,13 +7,17 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const srcDir = path.join(root, 'src');
 const distDir = path.join(root, 'dist');
 const pdfjsDir = path.join(root, 'node_modules', 'pdfjs-dist');
-const ortDistDir = path.join(root, 'node_modules', 'onnxruntime-web', 'dist');
 
 // IMPORTANT: Never delete `distDir` recursively!
 // Deleting the directory inode causes Google Chrome to drop unpacked extensions on restart/reload.
 // Instead, update files atomically in-place while keeping `dist/` and `manifest.json` continuously valid.
 fs.mkdirSync(path.join(distDir, 'icons'), { recursive: true });
-fs.mkdirSync(path.join(distDir, 'ort'), { recursive: true });
+
+// Remove legacy redundant external `ort/` glue directory if present (ORT factory is now inlined in ocr.worker.js)
+const legacyOrtDir = path.join(distDir, 'ort');
+if (fs.existsSync(legacyOrtDir)) {
+  fs.rmSync(legacyOrtDir, { recursive: true, force: true });
+}
 
 function atomicCopyFile(src, dest) {
   const tmp = `${dest}.tmp-${process.pid}`;
@@ -29,7 +33,7 @@ async function atomicBundle(opts) {
 }
 
 // Bundle JS entry points with esbuild (100% standalone MV3 CSP-safe, zero eval, minified)
-// Note: `mathRenderer.js` and `ocr.worker.js` are separate bundles so viewer startup stays instant!
+// Note: `mathRenderer.js`, `ocr.worker.js`, and `ocrSandbox.js` are separate bundles so viewer startup stays instant!
 await Promise.all([
   atomicBundle({
     entryPoints: [path.join(srcDir, 'background.js')],
@@ -72,20 +76,20 @@ await Promise.all([
     minify: true,
     outfile: path.join(distDir, 'ocr.worker.js'),
   }),
+  atomicBundle({
+    entryPoints: [path.join(srcDir, 'viewer', 'ocr', 'ocrSandbox.js')],
+    bundle: true,
+    format: 'esm',
+    target: 'chrome120',
+    minify: true,
+    outfile: path.join(distDir, 'ocrSandbox.js'),
+  }),
 ]);
 
 // Copy static HTML, CSS & manifest atomically
-for (const file of ['manifest.json', 'popup.html', 'popup.css', 'viewer.html', 'viewer.css']) {
+for (const file of ['manifest.json', 'popup.html', 'popup.css', 'viewer.html', 'viewer.css', 'ocr-sandbox.html']) {
   atomicCopyFile(path.join(srcDir, file), path.join(distDir, file));
 }
-
-// Copy ONLY the tiny (~25 KB) ONNX Runtime WASM JS glue file.
-// The 15 MB .wasm binary and all AI model weights download strictly ON-DEMAND after install!
-const ortGlueSrc = path.join(ortDistDir, 'ort-wasm-simd-threaded.mjs');
-if (!fs.existsSync(ortGlueSrc)) {
-  throw new Error(`Missing ONNX Runtime glue at ${ortGlueSrc}`);
-}
-atomicCopyFile(ortGlueSrc, path.join(distDir, 'ort', 'ort-wasm-simd-threaded.mjs'));
 
 // Copy PDF.js worker, cmaps, and standard_fonts for 100% offline rendering
 const workerSrc = path.join(pdfjsDir, 'build', 'pdf.worker.min.mjs');

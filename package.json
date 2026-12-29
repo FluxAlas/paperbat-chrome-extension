@@ -1,6 +1,6 @@
 {
   "name": "alaspdf-chrome-extension",
-  "version": "0.2.0-alpha",
+  "version": "0.2.1-alpha",
   "private": true,
   "type": "module",
   "description": "AlasPDF (based on Paperbat) — Standalone 60fps PDF Reader & Vector Stylus Editor for Google Chrome",

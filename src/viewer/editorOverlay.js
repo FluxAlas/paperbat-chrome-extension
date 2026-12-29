@@ -49,7 +49,7 @@ function svgEl(tag, attrs = {}) {
 }
 
 // Composite 0.00ms OS Hardware SVG Cursor: exact coverage circle (centered at hotspot) + cute eraser icon tucked at rim
-function buildEraserCursorDataUrl(diamPx, mode) {
+export function buildEraserCursorDataUrl(diamPx, mode) {
   const r = Math.max(2.5, diamPx / 2);
   const cx = Math.ceil(r + 3);
   const cy = Math.ceil(r + 3);

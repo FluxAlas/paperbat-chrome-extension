@@ -66,14 +66,20 @@ import {
   ocrDocToStructuredPages,
 } from '../src/viewer/ocr/ocrSchema.js';
 import { detectHardwareProfile } from '../src/viewer/ocr/hardwareProfile.js';
-import { MODEL_PACKS } from '../src/viewer/ocr/modelStore.js';
+import {
+  MODEL_PACKS,
+  ORT_WASM_SHA256,
+  ORT_WASM_EXACT_BYTES,
+  validateModelFileBytes,
+} from '../src/viewer/ocr/modelStore.js';
 import {
   preparePpocrDetTensor,
   extractBoxesFromDbMap,
   preparePpocrRecTensor,
   prepareTexoMathTensor,
+  prepareMathVisionTensor,
 } from '../src/viewer/ocr/preprocess.js';
-import { parsePaddleDict, decodeCtcGreedy } from '../src/viewer/ocr/engines/ppocrEngine.js';
+import { parsePaddleDict, parsePaddleRecHeightFromYaml, decodeCtcGreedy } from '../src/viewer/ocr/engines/ppocrEngine.js';
 import { parseFormulaNetTokenizer, decodeFormulaNetTokens } from '../src/viewer/ocr/engines/texoEngine.js';
 import { isLocalhostEndpoint } from '../src/viewer/ocr/engines/localBridgeEngine.js';
 import { buildSearchablePdf, extractOcrStateFromPdf, encodePdfUtf16BeHex } from '../src/viewer/ocr/searchablePdfBuilder.js';
@@ -1131,8 +1137,10 @@ test('Zero-Bloat On-Demand Local OCR Architecture: 0 MB Bundled AI Weights, Hard
   assert.equal(manifest.permissions.includes('unlimitedStorage'), true);
   assert.match(manifest.content_security_policy.extension_pages, /wasm-unsafe-eval/);
   assert.equal(fs.existsSync(path.join(distDir, 'ocr.worker.js')), true);
+  assert.equal(fs.existsSync(path.join(distDir, 'ocr-sandbox.html')), true);
+  assert.equal(fs.existsSync(path.join(distDir, 'ocrSandbox.js')), true);
   assert.equal(fs.existsSync(path.join(distDir, 'mathRenderer.js')), true);
-  assert.equal(fs.existsSync(path.join(distDir, 'ort', 'ort-wasm-simd-threaded.mjs')), true);
+  assert.equal(fs.existsSync(path.join(distDir, 'ort')), false, 'Legacy duplicate dist/ort/ glue directory must be removed');
 
   // Strict ZERO-BLOAT invariant: zero .onnx, .wasm, or Vazirmatn OCR font weights bundled inside dist/
   // (PDF.js's tiny standard_fonts/ fallback stays untouched)
@@ -1303,4 +1311,160 @@ test('Local OCR 3-Way Export (Markdown LaTeX, Word Native OMML, Searchable PDF) 
   const erasedMath = eraseStrokes([mathAnn], { x: 0.35, y: 0.35 }, { x: 0.36, y: 0.35 }, 12, 'partial', 600, 800);
   assert.equal(erasedMath.changed, true);
   assert.equal(erasedMath.annotations.length, 0);
+});
+
+test('v0.2.1 Fixes: WASM CSP 3-Tier Runtime, Math Pad Zero-Latency Ink & Multi-Tier Hardware Model Catalog', async () => {
+  const distDir = path.join(ROOT, 'dist');
+  const manifest = JSON.parse(fs.readFileSync(path.join(distDir, 'manifest.json'), 'utf8'));
+
+  // 1) Manifest declares extension_pages ('wasm-unsafe-eval', worker-src 'self') AND sandbox page (ocr-sandbox.html)
+  assert.equal(manifest.version, '0.2.1.0');
+  assert.equal(manifest.version_name, '0.2.1-alpha');
+  assert.match(manifest.content_security_policy.extension_pages, /script-src[^;]*'wasm-unsafe-eval'/);
+  assert.match(manifest.content_security_policy.extension_pages, /worker-src 'self'/);
+  assert.doesNotMatch(manifest.content_security_policy.extension_pages, /worker-src[^;]*wasm-unsafe-eval/);
+  assert.match(manifest.content_security_policy.sandbox, /'wasm-unsafe-eval'/);
+  assert.deepEqual(manifest.sandbox?.pages, ['ocr-sandbox.html']);
+
+  // Strict MV3 CSP check on ocr-sandbox.html too
+  const sandboxHtml = fs.readFileSync(path.join(distDir, 'ocr-sandbox.html'), 'utf8');
+  for (const [, attrs, body] of [...sandboxHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]) {
+    assert.match(attrs, /\bsrc=/i);
+    assert.equal(body.trim(), '');
+  }
+  assert.doesNotMatch(sandboxHtml, /\bon[a-z]+\s*=/i);
+
+  // 2) ORT worker/wasmRuntime: no dynamic wasmPaths.mjs override, exact ArrayBuffer freed after load, SELF_TEST present
+  const workerSrc = fs.readFileSync(path.join(ROOT, 'src', 'viewer', 'ocr', 'ocr.worker.js'), 'utf8');
+  const wasmRtSrc = fs.readFileSync(path.join(ROOT, 'src', 'viewer', 'ocr', 'wasmRuntime.js'), 'utf8');
+  const mgrSrc = fs.readFileSync(path.join(ROOT, 'src', 'viewer', 'ocr', 'ocrManager.js'), 'utf8');
+  assert.doesNotMatch(workerSrc, /wasmPaths\s*=\s*\{/, 'ocr.worker.js must NOT override wasmPaths with external .mjs');
+  assert.match(wasmRtSrc, /ort\.env\.wasm\.wasmPaths\s*=\s*undefined/);
+  assert.match(workerSrc, /ort\.env\.wasm\.wasmBinary\s*=\s*undefined/);
+  assert.match(workerSrc, /type === 'SELF_TEST'/);
+  assert.match(mgrSrc, /this\._queue\s*=/);
+  assert.match(mgrSrc, /diagnoseWasmStatus\s*\(/);
+  assert.match(mgrSrc, /class WasmCspReloadError/);
+  assert.match(mgrSrc, /_ensureSandbox\s*\(/);
+  assert.match(mgrSrc, /addEventListener\('abort'/);
+
+  // 3) Math Pad zero-latency dual-canvas ink fixes
+  const padSrc = fs.readFileSync(path.join(ROOT, 'src', 'viewer', 'mathPadModal.js'), 'utf8');
+  assert.doesNotMatch(padSrc, /getPreviewPoints/, 'Math Pad must never call nonexistent activeStab.getPreviewPoints()');
+  assert.match(padSrc, /activeStab\.points/);
+  assert.match(padSrc, /id="mp-active-canvas"/);
+  assert.match(padSrc, /requestAnimationFrame\(/);
+  assert.match(padSrc, /eraseStrokes\(/);
+  assert.match(padSrc, /buildEraserCursorDataUrl\(/);
+  assert.match(padSrc, /rawCoalesced\s*&&\s*rawCoalesced\.length\s*\?\s*rawCoalesced\s*:\s*\[e\]/);
+
+  // 4) Hardware-tiered multi-model catalog + SHA-256 pinned ORT runtime + zero bundled AI weights
+  const expectedPacks = [
+    'ort-runtime',
+    'ppocr-fa-lite',
+    'ppocr-fa-en',
+    'ppocr-v5-pro',
+    'texo-math',
+    'pix2text-mfr-fp16',
+    'pix2text-mfr-fp32',
+    'texify-int8',
+  ];
+  for (const id of expectedPacks) {
+    assert.ok(MODEL_PACKS[id], `Missing model pack ${id}`);
+  }
+  assert.equal(ORT_WASM_EXACT_BYTES, 14_848_852);
+  assert.equal(ORT_WASM_SHA256.length, 64);
+  assert.equal(MODEL_PACKS['ort-runtime'].files[0].expectedSha256, ORT_WASM_SHA256);
+
+  // 5) File integrity validation rejects Git LFS pointers, HTML 404s, truncated ONNX & wrong WASM hash
+  // Node 18 `node --test` does not auto-expose WebCrypto globally outside REPL; polyfill from node:crypto in test only.
+  if (!globalThis.crypto?.subtle && crypto.webcrypto) {
+    globalThis.crypto = crypto.webcrypto;
+  }
+  const enc = new TextEncoder();
+  const lfsBytes = enc.encode('version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 12345\n');
+  assert.equal((await validateModelFileBytes(lfsBytes, { filename: 'det.onnx', kind: 'onnx', minBytes: 10 })).ok, false);
+  const html404 = enc.encode('<!DOCTYPE html><html><body>404 Not Found</body></html>');
+  assert.equal((await validateModelFileBytes(html404, { filename: 'enc.onnx', kind: 'onnx', minBytes: 10 })).ok, false);
+  assert.equal((await validateModelFileBytes(new Uint8Array(64), { filename: 'enc.onnx', kind: 'onnx', minBytes: 5000 })).ok, false);
+  const badHashWasm = new Uint8Array(1_100_000);
+  badHashWasm.set([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00], 0);
+  assert.equal((await validateModelFileBytes(badHashWasm, {
+    filename: 'ort-wasm-simd-threaded.wasm',
+    kind: 'wasm',
+    minBytes: 1_000_000,
+    expectedSha256: ORT_WASM_SHA256,
+  })).ok, false);
+  const validTok = enc.encode(JSON.stringify({ model: { vocab: { '<s>': 0, x: 1 } } }));
+  assert.equal((await validateModelFileBytes(validTok, { filename: 'tokenizer.json', kind: 'json', minBytes: 10 })).ok, true);
+  const validDict = enc.encode(Array.from({ length: 25 }, (_, i) => `ch${i}`).join('\n'));
+  assert.equal((await validateModelFileBytes(validDict, { filename: 'dict.txt', kind: 'dict', minBytes: 10 })).ok, true);
+
+  // 6) PaddleOCR v5 YAML dictionary parser + rec height extractor (Persian letters & digits)
+  const sampleYaml = `
+PreProcess:
+  transform_ops:
+  - RecResizeImg:
+      image_shape:
+      - 3
+      - 48
+      - 320
+PostProcess:
+  name: CTCLabelDecode
+  character_dict:
+  - 'پ'
+  - "چ"
+  - ژ
+  - گ
+  - ی
+  - ک
+  - '۰'
+  - '۹'
+`;
+  const parsedYamlDict = parsePaddleDict(sampleYaml);
+  assert.deepEqual(parsedYamlDict, ['', 'پ', 'چ', 'ژ', 'گ', 'ی', 'ک', '۰', '۹', ' ']);
+  assert.equal(parsePaddleRecHeightFromYaml(sampleYaml, 32), 48);
+
+  // 7) ByteLevel BPE math tokenizer decoding (Pix2Text MFR 1.5 & Texify)
+  const bpeTok = parseFormulaNetTokenizer({
+    model: {
+      type: 'BPE',
+      vocab: { '<s>': 0, '<pad>': 1, '</s>': 2, '<unk>': 3, '$$': 4, '\\frac': 5, '{a}': 6, '{b}': 7, 'Ġ+': 8, 'Ġx': 9 },
+    },
+    decoder: { type: 'ByteLevel' },
+    added_tokens: [
+      { id: 0, content: '<s>', special: true },
+      { id: 1, content: '<pad>', special: true },
+      { id: 2, content: '</s>', special: true },
+      { id: 3, content: '<unk>', special: true },
+    ],
+  });
+  assert.equal(bpeTok.isByteLevel, true);
+  assert.equal(decodeFormulaNetTokens([0, 4, 5, 6, 7, 8, 9, 4, 2], bpeTok), '\\frac{a}{b} + x');
+
+  // 8) Multi-architecture math vision tensor shapes (Pix2Text 384 white pad & Texify 420 Donut)
+  const inkRgba = new Uint8ClampedArray(64 * 64 * 4).fill(255);
+  for (let y = 16; y < 48; y++) for (let x = 16; x < 48; x++) {
+    const p = (y * 64 + x) * 4;
+    inkRgba[p] = 10; inkRgba[p + 1] = 10; inkRgba[p + 2] = 10;
+  }
+  const p2tPrep = prepareMathVisionTensor(inkRgba, 64, 64, {
+    size: 384, mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5], padColor: 255, grayscale: false,
+  });
+  assert.deepEqual(p2tPrep.dims, [1, 3, 384, 384]);
+  assert.equal(p2tPrep.empty, false);
+
+  const texifyPrep = prepareMathVisionTensor(inkRgba, 64, 64, {
+    size: 420, mean: [0.485, 0.456, 0.406], std: [0.229, 0.224, 0.225], padColor: 255, grayscale: false,
+  });
+  assert.deepEqual(texifyPrep.dims, [1, 3, 420, 420]);
+  assert.equal(texifyPrep.empty, false);
+
+  // 9) 5-tier Hardware Profiler & overrides
+  assert.equal(detectHardwareProfile({ deviceMemory: 2, hardwareConcurrency: 2 }).hardwareTier, 'ultra-low');
+  assert.equal(detectHardwareProfile({ deviceMemory: 4, hardwareConcurrency: 4 }).hardwareTier, 'low');
+  assert.equal(detectHardwareProfile({ deviceMemory: 8, hardwareConcurrency: 6, hasWebGpu: false }).hardwareTier, 'balanced');
+  assert.equal(detectHardwareProfile({ deviceMemory: 8, hardwareConcurrency: 12, hasWebGpu: true }).hardwareTier, 'high');
+  assert.equal(detectHardwareProfile({ deviceMemory: 8, hardwareConcurrency: 12, tierOverride: 'workstation' }).hardwareTier, 'workstation');
+  assert.equal(detectHardwareProfile({ deviceMemory: 8, hardwareConcurrency: 12, tierOverride: 'ultra-low' }).recommendedPack, 'ppocr-fa-lite');
 });

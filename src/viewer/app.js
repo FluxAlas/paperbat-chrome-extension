@@ -179,6 +179,13 @@ class AlasPdfViewerApp {
     this.mathPadModal = new MathPadModal({
       ocrManager: this.ocrManager,
       getLabels: () => getStrings(this.lang),
+      getInkSettings: () => ({
+        stabilizerEnabled: this.stabilizerEnabled,
+        stabilizerStrength: this.stabilizerStrength,
+        pressureEnabled: this.pressureEnabled,
+        pressureSensitivity: this.pressureSensitivity,
+        lowEndMode: this.lowEndMode,
+      }),
       onPlace: (mathSpec) => {
         this.overlay.setPendingMath(mathSpec);
         this._syncToolButtons('math-place');
@@ -2273,8 +2280,8 @@ class AlasPdfViewerApp {
   async _runRegionOcr(pageId, rectNorm) {
     const tr = getStrings(this.lang);
     const bridgeOn = Boolean(this.ocrManager.bridgeConfig?.enabled);
-    const ready = bridgeOn || (await this.ocrManager.isPackReady('ppocr-fa-en'));
-    if (!ready) {
+    const readyPack = bridgeOn ? 'local-bridge' : await this.ocrManager.resolveReadyPack('ocr');
+    if (!readyPack) {
       this.toast(tr.ocr.downloadModelFirst, 'err');
       this.ocrModal.open({ initialTab: 'models' });
       return;

@@ -1,5 +1,6 @@
-// PP-OCR Mobile ONNX Engine (Persian/Arabic + English) running on single-threaded CPU WASM.
-// Designed for low-end CPUs: strict tensor disposal, zero GPU memory leaks, instant idle cleanup.
+// PP-OCR Mobile / Server ONNX Engine (Persian/Arabic + English) running on single-threaded CPU WASM.
+// Supports both PP-OCRv3 (.txt dicts, H=32) and PP-OCRv5 (inference.yml dicts, H=48),
+// sequential memory-safe session loading, low-end arena disabling, and cooperative yielding.
 
 import {
   cropRgba,
@@ -15,14 +16,65 @@ import {
   hasRtlScript,
 } from '../ocrSchema.js';
 
+function unquoteYamlScalar(raw) {
+  const s = raw.trim();
+  if (s.length >= 2 && s[0] === "'" && s[s.length - 1] === "'") {
+    return s.slice(1, -1).replace(/''/g, "'");
+  }
+  if (s.length >= 2 && s[0] === '"' && s[s.length - 1] === '"') {
+    try {
+      return JSON.parse(s);
+    } catch {
+      return s.slice(1, -1);
+    }
+  }
+  return s;
+}
+
+/**
+ * Parses BOTH plain newline-delimited PaddleOCR `.txt` dictionaries AND
+ * PaddleOCR v5 `inference.yml` files (`PostProcess.character_dict:`).
+ */
 export function parsePaddleDict(dictText) {
-  // Index 0 is CTC blank token; characters start at index 1; trailing space token at end.
-  const lines = String(dictText || '')
-    .replace(/\r\n/g, '\n')
-    .split('\n');
-  // Strip a single trailing empty line from final newline
+  const raw = String(dictText || '').replace(/\r\n/g, '\n');
+
+  // Detect PaddleOCR v5 `inference.yml` format containing `character_dict:`
+  const yamlMatch = raw.match(/(?:^|\n)([ \t]*)character_dict:\s*\n([\s\S]*)$/);
+  if (yamlMatch) {
+    const baseIndent = yamlMatch[1].length;
+    const bodyLines = yamlMatch[2].split('\n');
+    const chars = [];
+    for (const line of bodyLines) {
+      if (!line.trim() || line.trimStart().startsWith('#')) continue;
+      const itemMatch = line.match(/^([ \t]*)-\s(.*)$/);
+      if (itemMatch) {
+        chars.push(unquoteYamlScalar(itemMatch[2]));
+      } else {
+        const curIndent = (line.match(/^([ \t]*)/)?.[1] || '').length;
+        if (curIndent <= baseIndent) break;
+      }
+    }
+    if (chars.length > 0) {
+      return ['', ...chars, ' '];
+    }
+  }
+
+  // Standard plain `.txt` dictionary (one character per line)
+  const lines = raw.split('\n');
   if (lines.length && lines[lines.length - 1] === '') lines.pop();
   return ['', ...lines, ' '];
+}
+
+/**
+ * Extracts `RecResizeImg.image_shape` height (32 or 48) from a PaddleOCR `inference.yml` if present.
+ */
+export function parsePaddleRecHeightFromYaml(dictText, fallback = 32) {
+  const m = String(dictText || '').match(/image_shape:\s*\n\s*-\s*3\s*\n\s*-\s*(\d+)/);
+  if (m) {
+    const h = Number(m[1]);
+    if (h >= 24 && h <= 64) return h;
+  }
+  return fallback;
 }
 
 /**
@@ -49,7 +101,6 @@ export function decodeCtcGreedy(data, seqLen, numClasses, charset) {
       const ch = charset[bestIdx];
       if (ch !== undefined) {
         text += ch;
-        // Handle both softmax probabilities [0..1] and raw logits
         let prob = bestVal;
         if (bestVal < 0 || bestVal > 1.001) {
           let expSum = 0;
@@ -81,38 +132,54 @@ export class PpocrEngine {
     this.recEnHeight = 32;
   }
 
-  async load({ detBytes, recFaBytes, dictFaText, recEnBytes, dictEnText }) {
+  async load({
+    detBytes,
+    recFaBytes,
+    dictFaText,
+    recEnBytes,
+    dictEnText,
+    recFaHeight = null,
+    recEnHeight = null,
+    enableCpuMemArena = true,
+  }) {
     const opts = {
       executionProviders: ['wasm'],
       graphOptimizationLevel: 'all',
       intraOpNumThreads: 1,
       interOpNumThreads: 1,
+      enableCpuMemArena: Boolean(enableCpuMemArena),
+      enableMemPattern: Boolean(enableCpuMemArena),
     };
-    if (detBytes && !this.detSession) {
-      this.detSession = await this.ort.InferenceSession.create(detBytes, opts);
-    }
-    if (recFaBytes && !this.recFaSession) {
-      this.recFaSession = await this.ort.InferenceSession.create(recFaBytes, opts);
-      this.dictFa = parsePaddleDict(dictFaText);
-      this.recFaHeight = this._inferRecHeight(this.recFaSession, 32);
-    }
-    if (recEnBytes && !this.recEnSession) {
-      this.recEnSession = await this.ort.InferenceSession.create(recEnBytes, opts);
-      this.dictEn = parsePaddleDict(dictEnText);
-      this.recEnHeight = this._inferRecHeight(this.recEnSession, 32);
+    try {
+      if (detBytes && !this.detSession) {
+        this.detSession = await this.ort.InferenceSession.create(detBytes, opts);
+      }
+      if (recFaBytes && !this.recFaSession) {
+        this.recFaSession = await this.ort.InferenceSession.create(recFaBytes, opts);
+        this.dictFa = parsePaddleDict(dictFaText);
+        const ymlH = parsePaddleRecHeightFromYaml(dictFaText, recFaHeight || 32);
+        this.recFaHeight = recFaHeight || this._inferRecHeight(this.recFaSession, ymlH);
+      }
+      if (recEnBytes && !this.recEnSession) {
+        this.recEnSession = await this.ort.InferenceSession.create(recEnBytes, opts);
+        this.dictEn = parsePaddleDict(dictEnText);
+        const ymlH = parsePaddleRecHeightFromYaml(dictEnText, recEnHeight || 32);
+        this.recEnHeight = recEnHeight || this._inferRecHeight(this.recEnSession, ymlH);
+      }
+    } catch (err) {
+      await this.dispose();
+      throw err;
     }
   }
 
   _inferRecHeight(session, fallback = 32) {
     try {
-      const meta = session.inputMetadata?.[0] || session.inputNames?.[0];
+      const meta = session.inputMetadata?.[0];
       const dims = meta?.dimensions || meta?.shape;
       if (Array.isArray(dims) && typeof dims[2] === 'number' && dims[2] >= 24 && dims[2] <= 64) {
         return dims[2];
       }
-    } catch {
-      // Dynamic height; fallback 32 (matches monkt/paddleocr-onnx config)
-    }
+    } catch {}
     return fallback;
   }
 
@@ -127,7 +194,7 @@ export class PpocrEngine {
     try {
       results = await this.detSession.run({ [inputName]: inputTensor });
       const out = results[outputName];
-      const outDims = out.dims; // [1, 1, H, W]
+      const outDims = out.dims;
       const mapH = outDims[outDims.length - 2] || prep.resizeH;
       const mapW = outDims[outDims.length - 1] || prep.resizeW;
       return extractBoxesFromDbMap(out.data, mapW, mapH, {
@@ -170,8 +237,6 @@ export class PpocrEngine {
       return await runRec(this.recFaSession, this.dictFa, this.recFaHeight);
     }
 
-    // Dual-language smart mode ('fa+en'): run Persian/Arabic first (which covers FA + EN + digits),
-    // and cross-check with English PP-OCRv5 when no Persian script is detected for crisper Latin accuracy!
     let best = { text: '', confidence: 0 };
     if (this.recFaSession) {
       best = await runRec(this.recFaSession, this.dictFa, this.recFaHeight);
@@ -185,16 +250,16 @@ export class PpocrEngine {
     return best;
   }
 
-  async recognizePage(rgba, width, height, { lang = 'fa+en', maxSide = 960, onBoxProgress } = {}) {
+  async recognizePage(rgba, width, height, { lang = 'fa+en', maxSide = 960, onBoxProgress, yieldSlice = null } = {}) {
     const cleanRgba = normalizePageIllumination(rgba, width, height);
     let boxes = await this.detectBoxes(cleanRgba, width, height, { maxSide, enhance: false });
     if (!boxes.length) {
-      // Fallback: treat entire crop as a single line (great for small Region OCR snips!)
       boxes = [{ x: 0, y: 0, w: 1, h: 1, score: 0.75 }];
     }
 
     const blocks = [];
     for (let i = 0; i < boxes.length; i++) {
+      if (yieldSlice) await yieldSlice();
       const b = boxes[i];
       const crop = cropRgba(cleanRgba, width, height, b.x * width, b.y * height, b.w * width, b.h * height);
       const rec = await this.recognizeCrop(crop.data, crop.width, crop.height, { lang });
