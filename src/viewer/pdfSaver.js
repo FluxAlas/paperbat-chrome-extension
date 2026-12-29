@@ -204,14 +204,16 @@ export async function savePdf({ sourcePdfBuffers, store, renderTextToPng = defau
     return fontCache[key];
   }
 
-  // Cache ExtGState objects per document for stroke opacity < 1
+  // Cache ExtGState objects per document for stroke opacity < 1 and multiply highlight blending
   const extGStateCache = new Map();
-  function getStrokeOpacityGState(page, opacity) {
-    const key = Math.round(opacity * 100);
+  function getStrokeOpacityGState(page, opacity, multiply = false) {
+    const key = `${Math.round(opacity * 100)}_${multiply ? 'M' : 'N'}`;
     let entry = extGStateCache.get(key);
     if (!entry) {
       const gsName = PDFName.of(`GS_PB_A${key}`);
-      const gsDict = outDoc.context.obj({ Type: 'ExtGState', CA: opacity, ca: opacity });
+      const dictSpec = { Type: 'ExtGState', CA: opacity, ca: opacity };
+      if (multiply) dictSpec.BM = PDFName.of('Multiply');
+      const gsDict = outDoc.context.obj(dictSpec);
       const gsRef = outDoc.context.register(gsDict);
       entry = { gsName, gsRef };
       extGStateCache.set(key, entry);
@@ -282,7 +284,8 @@ export async function savePdf({ sourcePdfBuffers, store, renderTextToPng = defau
         const box = mapRectToPdf(ann.x, ann.y, ann.w, ann.h, pw, ph, totalRot);
         pdfPage.drawRectangle({ ...box, color: rgb(0, 0, 0), opacity: 1 });
       } else if (ann.type === 'draw' && Array.isArray(ann.points) && ann.points.length >= 1) {
-        const thickness = Math.max(0.5, Number(ann.strokeWidth) || 2.5);
+        const thickness = Math.max(0.4, Number(ann.strokeWidth) || 2.5);
+        const isHighlighter = Boolean(ann.isHighlighter);
         const treatAsDot = Boolean(ann.isDot) || isStrokeDot(ann.points, visualSize.vw, visualSize.vh, thickness);
 
         if (treatAsDot) {
@@ -290,21 +293,34 @@ export async function savePdf({ sourcePdfBuffers, store, renderTextToPng = defau
           // so every PDF reader (PDFium, PDF.js, Poppler, Acrobat, Preview, Hayro) renders dots reliably.
           const c = dotCenter(ann.points);
           const center = mapPointToPdf(c.x, c.y, pw, ph, totalRot);
-          pdfPage.drawCircle({
-            x: center.x,
-            y: center.y,
-            size: Math.max(0.75, thickness * 0.5),
-            color,
-            opacity,
-            borderWidth: 0,
-          });
+          if (isHighlighter) {
+            pdfPage.pushOperators(pushGraphicsState(), setGraphicsState(getStrokeOpacityGState(pdfPage, opacity, true)));
+            // Omit `opacity` here so pdf-lib does not emit a second /GS operator overriding our Multiply + alpha ExtGState
+            pdfPage.drawCircle({
+              x: center.x,
+              y: center.y,
+              size: Math.max(0.75, thickness * 0.5),
+              color,
+              borderWidth: 0,
+            });
+            pdfPage.pushOperators(popGraphicsState());
+          } else {
+            pdfPage.drawCircle({
+              x: center.x,
+              y: center.y,
+              size: Math.max(0.75, thickness * 0.5),
+              color,
+              opacity,
+              borderWidth: 0,
+            });
+          }
         } else {
           // Pure vector Xournal++-style continuous Bezier/polyline path with Round Cap & Round Join
           const pdfPts = ann.points.map((p) => mapPointToPdf(p.x, p.y, pw, ph, totalRot));
           const segs = buildPdfStrokeSegments(pdfPts, Boolean(ann.smoothed));
           const ops = [pushGraphicsState()];
-          if (opacity < 0.995) {
-            ops.push(setGraphicsState(getStrokeOpacityGState(pdfPage, opacity)));
+          if (opacity < 0.995 || isHighlighter) {
+            ops.push(setGraphicsState(getStrokeOpacityGState(pdfPage, opacity, isHighlighter)));
           }
           ops.push(
             setLineCap(LineCapStyle.Round),

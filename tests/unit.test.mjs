@@ -223,9 +223,78 @@ test('Built dist/ bundle is 100% standalone, rebranded to AlasPDF, and CSP-compl
     assert.match(viewerHtml, new RegExp(`value="${level}"`), `Missing stabilizer level ${level}`);
   }
 
-  // Verify live SVG ellipse preview (not a rectangle div!)
+  // Verify live SVG ellipse preview (not a rectangle div!) and NO inline pointer cursor hijacking after drawing
   const overlaySrc = fs.readFileSync(path.join(ROOT, 'src', 'viewer', 'editorOverlay.js'), 'utf8');
   assert.match(overlaySrc, /svgEl\('ellipse'/, 'Ellipse tool must render live SVG <ellipse> preview while dragging');
+  assert.doesNotMatch(overlaySrc, /\.style\.cursor\s*=\s*'pointer'/, 'Must not set inline pointer cursor on SVG hits (breaks draw cursor on stroke end)');
+
+  // Verify pencil SVG cursor, highlighter SVG cursor, and child pointer-events isolation during Draw/Highlight/Eraser
+  const viewerCss = fs.readFileSync(path.join(distDir, 'viewer.css'), 'utf8');
+  assert.match(viewerCss, /\[data-tool="draw"\][^}]*cursor:\s*url\("data:image\/svg\+xml/s, 'Draw tool must use custom pencil SVG cursor');
+  assert.match(viewerCss, /\[data-tool="highlight"\][^}]*cursor:\s*url\("data:image\/svg\+xml/s, 'Highlight tool must use custom highlighter SVG cursor');
+  assert.match(viewerCss, /:not\(\[data-tool="select"\]\):not\(\[data-tool="select-region"\]\)[^{]*\{[^}]*pointer-events:\s*none\s*!important/s, 'Non-select tools must isolate child pointer-events & cursor');
+
+  // Verify expanded fine-grained pen thickness options (>= 15 presets) + precision slider + freehand highlighter controls
+  const strokeOptCount = (viewerHtml.match(/<select id="tool-stroke"[\s\S]*?<\/select>/i)?.[0].match(/<option\b/g) || []).length;
+  assert.ok(strokeOptCount >= 15, `Expected >= 15 fine-grained pen sizes, got ${strokeOptCount}`);
+  assert.match(viewerHtml, /id="draw-width-slider"/i, 'Missing fine-grained pen width slider');
+  assert.match(viewerHtml, /id="highlight-subcontrols"/i, 'Missing freehand highlighter controls');
+  assert.match(viewerHtml, /id="hl-opacity"/i, 'Missing highlighter opacity slider');
+  assert.match(viewerHtml, /id="hl-width"/i, 'Missing highlighter width selector');
+});
+
+test('Freehand vector Highlighter: saves with custom opacity & Multiply blend mode and supports Eraser', async () => {
+  const store = new AnnotationStore();
+  store.loadDocument([{ isBlank: true, sourceDocIndex: -1, sourcePageIndex: -1, widthPt: 600, heightPt: 800 }]);
+  const pid = store.pages[0].id;
+
+  store.addAnnotation(pid, {
+    type: 'draw',
+    isHighlighter: true,
+    color: '#fde047',
+    opacity: 0.45,
+    strokeWidth: 16,
+    smoothed: true,
+    points: [
+      { x: 0.15, y: 0.3 },
+      { x: 0.45, y: 0.31 },
+      { x: 0.75, y: 0.3 },
+    ],
+  });
+
+  // Single-tap highlighter dot must also keep Multiply + custom opacity without pdf-lib emitting an overriding /GS
+  store.addAnnotation(pid, {
+    type: 'draw',
+    isHighlighter: true,
+    isDot: true,
+    color: '#fde047',
+    opacity: 0.45,
+    strokeWidth: 16,
+    points: [{ x: 0.25, y: 0.6 }],
+  });
+
+  const saved = await savePdf({ sourcePdfBuffers: [], store });
+  const loaded = await PDFDocument.load(saved, { updateMetadata: false });
+  const stream = extractDecompressedPageStreams(loaded, 0);
+  assert.match(stream, /\/GS_PB_A45_M gs/, 'Highlighter stroke must apply Multiply ExtGState with 45% opacity');
+  assert.match(stream, /\b16 w\b/, 'Highlighter stroke must preserve its custom 16pt width');
+  assert.match(stream, /\bc\b/, 'Smoothed freehand highlighter must save as cubic Bezier vector');
+  assert.doesNotMatch(stream, /\/GS-\d+ gs/, 'Highlighter dot must not emit an overriding opaque pdf-lib ExtGState');
+
+  // Verify the ExtGState dict actually sets CA=0.45, ca=0.45 and BM=/Multiply
+  const extGs = loaded.getPages()[0].node.Resources().get(PDFName.of('ExtGState'));
+  const gsRef = extGs.get(PDFName.of('GS_PB_A45_M'));
+  const gsDict = loaded.context.lookup(gsRef);
+  assert.equal(gsDict.get(PDFName.of('BM')).toString(), '/Multiply');
+  assert.ok(Math.abs(gsDict.get(PDFName.of('CA')).asNumber() - 0.45) < 1e-6);
+  assert.ok(Math.abs(gsDict.get(PDFName.of('ca')).asNumber() - 0.45) < 1e-6);
+
+  // Verify partial eraser cleanly splits freehand highlighter strokes too
+  const erased = eraseStrokes(store.getAnnotations(pid), { x: 0.45, y: 0.25 }, { x: 0.45, y: 0.35 }, 18, 'partial', 600, 800);
+  assert.equal(erased.changed, true);
+  assert.equal(erased.annotations.length, 3);
+  assert.equal(erased.annotations[0].isHighlighter, true);
+  assert.equal(erased.annotations[0].opacity, 0.45);
 });
 
 test('RTL Persian rendering regression & symmetric FA/EN bilingual dictionaries', () => {

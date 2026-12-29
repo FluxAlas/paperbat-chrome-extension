@@ -432,6 +432,23 @@ html, body {
 }
 .subbar-select:disabled { opacity: 0.45; }
 
+.subbar-range {
+  width: 96px;
+  height: 4px;
+  accent-color: var(--blue);
+  cursor: pointer;
+}
+
+.range-val {
+  min-width: 38px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+}
+
 .mode-switch {
   display: inline-flex;
   align-items: center;
@@ -663,6 +680,7 @@ html, body {
 }
 [data-tool]:not([data-tool="select"]) .textLayer {
   pointer-events: none;
+  user-select: none;
 }
 
 /* Form Layer */
@@ -698,19 +716,40 @@ html, body {
 }
 .pdf-annot-overlay[data-tool]:not([data-tool="select"]):not([data-tool="hand"]) {
   pointer-events: auto;
+  user-select: none;
   cursor: crosshair;
+}
+.pdf-annot-overlay[data-tool="draw"] {
+  touch-action: none;
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M16.6 3.8a2.1 2.1 0 0 1 3 0l.6.6a2.1 2.1 0 0 1 0 3l-1.9 1.9-3.6-3.6 1.9-1.9z' fill='%23f472b6' stroke='%23111827' stroke-width='1.4' stroke-linejoin='round'/%3E%3Cpath d='M2.5 21.5l1.8-5.4L14.7 5.7l3.6 3.6L7.9 19.7l-5.4 1.8z' fill='%23fbbf24' stroke='%23111827' stroke-width='1.4' stroke-linejoin='round'/%3E%3Cpath d='M2.5 21.5l3-1-2-2-1 3z' fill='%23111827'/%3E%3C/svg%3E") 2 22, crosshair;
+}
+.pdf-annot-overlay[data-tool="highlight"] {
+  touch-action: none;
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M3 20.5l4.2-1.2L19.5 7a2 2 0 0 0 0-2.8l-1.2-1.2a2 2 0 0 0-2.8 0L3.2 15.3 3 20.5z' fill='%23fde047' stroke='%23111827' stroke-width='1.5' stroke-linejoin='round'/%3E%3Cpath d='M13.5 5l5.5 5.5' stroke='%23111827' stroke-width='1.4'/%3E%3Cpath d='M3 20.5h6' stroke='%23eab308' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E") 3 21, crosshair;
 }
 .pdf-annot-overlay[data-tool="select-region"] {
   pointer-events: auto;
   cursor: crosshair;
   touch-action: none;
 }
-.pdf-annot-overlay[data-tool="draw"],
 .pdf-annot-overlay[data-tool="eraser"] {
   touch-action: none;
-}
-.pdf-annot-overlay[data-tool="eraser"] {
   cursor: none;
+}
+
+/* Prevent existing strokes/annotations from hijacking pointer or flipping cursor to 'pointer' while drawing, highlighting, or erasing */
+.pdf-annot-overlay[data-tool]:not([data-tool="select"]):not([data-tool="select-region"]) *:not(.annot-inline-editor) {
+  pointer-events: none !important;
+  cursor: inherit !important;
+}
+
+.pdf-annot-overlay[data-tool="select"] .annot-svg-hit,
+.pdf-annot-overlay[data-tool="select-region"] .annot-svg-hit {
+  cursor: pointer;
+}
+
+.annot-highlighter-path {
+  mix-blend-mode: multiply;
 }
 
 /* Xournal++-style Region Selection Marquee & Group Move/Resize Box */

@@ -40,6 +40,9 @@ export class EditorOverlayManager {
     this.tool = 'select';
     this.color = '#1473e6';
     this.strokeWidth = 2.5;
+    this.highlightColor = '#fde047';
+    this.highlightOpacity = 0.35;
+    this.highlightWidth = 16;
     this.fontSize = 15;
     this.bold = false;
     this.italic = false;
@@ -94,7 +97,24 @@ export class EditorOverlayManager {
   }
 
   setStrokeWidth(w) {
-    this.strokeWidth = Math.max(0.5, Number(w) || 2.5);
+    this.strokeWidth = Math.max(0.4, Math.min(20, Number(w) || 2.5));
+  }
+
+  setHighlightColor(color) {
+    this.highlightColor = color;
+    if (this.selection && this.selection.ids.size > 0) {
+      const { pageId, ids } = this.selection;
+      this.store.updateAnnotationsBatch(pageId, [...ids], (ann) => ({ ...ann, color }));
+      this.renderPage(pageId);
+    }
+  }
+
+  setHighlightOpacity(op) {
+    this.highlightOpacity = Math.max(0.1, Math.min(0.9, Number(op) || 0.35));
+  }
+
+  setHighlightWidth(w) {
+    this.highlightWidth = Math.max(4, Math.min(60, Number(w) || 16));
   }
 
   setStabilizer(enabled, strength = this.stabilizerStrength) {
@@ -263,24 +283,26 @@ export class EditorOverlayManager {
         }
       } else if (ann.type === 'draw' && Array.isArray(ann.points) && ann.points.length >= 1) {
         hasSvg = true;
-        const sw = Math.max(0.5, Number(ann.strokeWidth) || 2.5);
+        const sw = Math.max(0.4, Number(ann.strokeWidth) || 2.5);
         const col = ann.color || '#1473e6';
         const op = typeof ann.opacity === 'number' ? ann.opacity : 1;
+        const isHl = Boolean(ann.isHighlighter);
         const dot = Boolean(ann.isDot) || isStrokeDot(ann.points, vw, vh, sw);
 
         if (dot) {
           const c = dotCenter(ann.points);
           const hitCircle = svgEl('circle', {
+            class: 'annot-svg-hit',
             cx: (c.x * vw).toFixed(2),
             cy: (c.y * vh).toFixed(2),
             r: Math.max(6, sw * 0.8).toFixed(2),
             fill: 'transparent',
             'pointer-events': 'all',
           });
-          hitCircle.style.cursor = 'pointer';
           hitCircle.addEventListener('pointerdown', (e) => this._onAnnotSelect(e, pageId, ann));
 
           const circle = svgEl('circle', {
+            ...(isHl ? { class: 'annot-highlighter-path' } : {}),
             cx: (c.x * vw).toFixed(2),
             cy: (c.y * vh).toFixed(2),
             r: Math.max(0.75, sw * 0.5).toFixed(2),
@@ -295,8 +317,8 @@ export class EditorOverlayManager {
           svg.append(circle, hitCircle);
         } else {
           const d = buildSvgPathD(ann.points, vw, vh, Boolean(ann.smoothed));
-          // Wide transparent hit path so thin handwritten strokes are easy to click & select
           const hitPath = svgEl('path', {
+            class: 'annot-svg-hit',
             d,
             fill: 'none',
             stroke: 'transparent',
@@ -305,10 +327,10 @@ export class EditorOverlayManager {
             'stroke-linejoin': 'round',
             'pointer-events': 'stroke',
           });
-          hitPath.style.cursor = 'pointer';
           hitPath.addEventListener('pointerdown', (e) => this._onAnnotSelect(e, pageId, ann));
 
           const path = svgEl('path', {
+            ...(isHl ? { class: 'annot-highlighter-path' } : {}),
             d,
             fill: 'none',
             stroke: col,
@@ -373,7 +395,7 @@ export class EditorOverlayManager {
             }));
           }
         }
-        node.style.cursor = 'pointer';
+        node.classList.add('annot-svg-hit');
         node.addEventListener('pointerdown', (e) => this._onAnnotSelect(e, pageId, ann));
         svg.appendChild(node);
       } else if (ann.type === 'redact') {
@@ -716,7 +738,7 @@ export class EditorOverlayManager {
   _bindOverlayEvents(pageId, overlay) {
     overlay.addEventListener('pointermove', (e) => {
       const hwEraser = e.pointerType === 'pen' && (e.buttons & 32);
-      if (this.tool === 'eraser' || (this.tool === 'draw' && hwEraser)) {
+      if (this.tool === 'eraser' || ((this.tool === 'draw' || this.tool === 'highlight') && hwEraser)) {
         this._updateEraserCursor(e, pageId, overlay);
       }
     });
@@ -744,7 +766,7 @@ export class EditorOverlayManager {
         return;
       }
 
-      if (this.tool === 'eraser' || (this.tool === 'draw' && isHardwareEraser)) {
+      if (this.tool === 'eraser' || ((this.tool === 'draw' || this.tool === 'highlight') && isHardwareEraser)) {
         e.preventDefault();
         this._handleErase(e, pageId, overlay, rect, nx, ny);
         return;
@@ -795,11 +817,17 @@ export class EditorOverlayManager {
 
       if (this.tool === 'draw') {
         e.preventDefault();
-        this._handleFreehand(e, pageId, overlay, rect, nx, ny);
+        this._handleFreehand(e, pageId, overlay, rect, nx, ny, { isHighlighter: false });
         return;
       }
 
-      if (['highlight', 'underline', 'strikeout', 'rect', 'ellipse', 'line', 'arrow', 'redact'].includes(this.tool)) {
+      if (this.tool === 'highlight') {
+        e.preventDefault();
+        this._handleFreehand(e, pageId, overlay, rect, nx, ny, { isHighlighter: true });
+        return;
+      }
+
+      if (['underline', 'strikeout', 'rect', 'ellipse', 'line', 'arrow', 'redact'].includes(this.tool)) {
         e.preventDefault();
         this._handleDragBox(e, pageId, overlay, rect, nx, ny, this.tool);
       }
@@ -864,13 +892,18 @@ export class EditorOverlayManager {
     overlay.addEventListener('pointercancel', finish);
   }
 
-  _handleFreehand(startEvent, pageId, overlay, rect, startX, startY) {
+  _handleFreehand(startEvent, pageId, overlay, rect, startX, startY, { isHighlighter = false } = {}) {
     overlay.setPointerCapture(startEvent.pointerId);
     const { vw, vh } = this._getPageDims(pageId);
-    const sw = Math.max(0.5, Number(this.strokeWidth) || 2.5);
+    const sw = isHighlighter
+      ? Math.max(4, Number(this.highlightWidth) || 16)
+      : Math.max(0.4, Number(this.strokeWidth) || 2.5);
+    const col = isHighlighter ? this.highlightColor : this.color;
+    const op = isHighlighter ? this.highlightOpacity : 1;
+
     const stabilizer = new StrokeStabilizer({
-      enabled: this.stabilizerEnabled,
-      strength: this.stabilizerStrength,
+      enabled: isHighlighter ? true : this.stabilizerEnabled,
+      strength: isHighlighter ? 'low' : this.stabilizerStrength,
       vw,
       vh,
       strokeWidth: sw,
@@ -883,15 +916,19 @@ export class EditorOverlayManager {
       preserveAspectRatio: 'none',
     });
     const dotPreview = svgEl('circle', {
+      ...(isHighlighter ? { class: 'annot-highlighter-path' } : {}),
       cx: (startX * vw).toFixed(2),
       cy: (startY * vh).toFixed(2),
       r: Math.max(0.75, sw * 0.5).toFixed(2),
-      fill: this.color,
+      fill: col,
+      'fill-opacity': op,
     });
     const pathPreview = svgEl('path', {
+      ...(isHighlighter ? { class: 'annot-highlighter-path' } : {}),
       d: '',
       fill: 'none',
-      stroke: this.color,
+      stroke: col,
+      'stroke-opacity': op,
       'stroke-width': sw,
       'stroke-linecap': 'round',
       'stroke-linejoin': 'round',
@@ -900,10 +937,13 @@ export class EditorOverlayManager {
     overlay.appendChild(previewSvg);
 
     let lastClientPt = { x: startX, y: startY };
+    let shiftLocked = Boolean(startEvent.shiftKey && isHighlighter);
 
     const sampleEvent = (ev) => {
       const px = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-      const py = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+      const pyRaw = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+      if (isHighlighter && ev.shiftKey) shiftLocked = true;
+      const py = shiftLocked ? startY : pyRaw;
       lastClientPt = { x: px, y: py };
       return stabilizer.push(lastClientPt);
     };
@@ -916,7 +956,8 @@ export class EditorOverlayManager {
       }
       if (dirty && stabilizer.points.length >= 2) {
         dotPreview.style.display = 'none';
-        pathPreview.setAttribute('d', buildSvgPathD(stabilizer.points, vw, vh, this.stabilizerEnabled));
+        const useSmooth = isHighlighter ? true : this.stabilizerEnabled;
+        pathPreview.setAttribute('d', buildSvgPathD(stabilizer.points, vw, vh, useSmooth));
       }
     };
 
@@ -928,17 +969,18 @@ export class EditorOverlayManager {
       previewSvg.remove();
 
       if (ev && typeof ev.clientX === 'number') {
-        lastClientPt = {
-          x: Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)),
-          y: Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height)),
-        };
+        const px = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+        const pyRaw = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+        lastClientPt = { x: px, y: shiftLocked ? startY : pyRaw };
       }
 
       const result = stabilizer.finish(lastClientPt);
       if (result.points.length >= 1) {
         this.store.addAnnotation(pageId, {
           type: 'draw',
-          color: this.color,
+          isHighlighter,
+          color: col,
+          opacity: op,
           strokeWidth: sw,
           points: result.points,
           isDot: result.isDot,

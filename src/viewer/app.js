@@ -44,6 +44,11 @@ class AlasPdfViewerApp {
     this.paperInvert = false;
     this.stabilizerEnabled = true;
     this.stabilizerStrength = 'very_low';
+    this.strokeWidth = 2.5;
+    this.drawColor = '#1473e6';
+    this.highlightColor = '#fde047';
+    this.highlightOpacity = 0.35;
+    this.highlightWidth = 16;
     this.eraserMode = 'partial';
     this.eraserSize = 16;
     this.sourceUrl = '';
@@ -129,6 +134,11 @@ class AlasPdfViewerApp {
       stabilizerEnabled: true,
       stabilizerStrength: 'very_low',
       stabilizerPrefVersion: 0,
+      strokeWidth: 2.5,
+      drawColor: '#1473e6',
+      highlightColor: '#fde047',
+      highlightOpacity: 0.35,
+      highlightWidth: 16,
       eraserMode: 'partial',
       eraserSize: 16,
     });
@@ -146,9 +156,19 @@ class AlasPdfViewerApp {
     } else {
       this.stabilizerStrength = stored.stabilizerStrength || 'very_low';
     }
+    this.strokeWidth = Math.max(0.4, Math.min(14, Number(stored.strokeWidth) || 2.5));
+    this.drawColor = stored.drawColor || '#1473e6';
+    this.highlightColor = stored.highlightColor || '#fde047';
+    this.highlightOpacity = Math.max(0.1, Math.min(0.85, Number(stored.highlightOpacity) || 0.35));
+    this.highlightWidth = Math.max(6, Math.min(40, Number(stored.highlightWidth) || 16));
     this.eraserMode = stored.eraserMode === 'stroke' ? 'stroke' : 'partial';
     this.eraserSize = Number(stored.eraserSize) || 16;
 
+    this.overlay.setColor(this.drawColor);
+    this.overlay.setStrokeWidth(this.strokeWidth);
+    this.overlay.setHighlightColor(this.highlightColor);
+    this.overlay.setHighlightOpacity(this.highlightOpacity);
+    this.overlay.setHighlightWidth(this.highlightWidth);
     this.overlay.setStabilizer(this.stabilizerEnabled, this.stabilizerStrength);
     this.overlay.setEraserMode(this.eraserMode);
     this.overlay.setEraserRadius(this.eraserSize);
@@ -264,8 +284,9 @@ class AlasPdfViewerApp {
     document.getElementById('stamp-apply').textContent = tr.stampApply;
     document.getElementById('cmd-input').placeholder = tr.cmdPlaceholder;
 
-    // 5-level Pen Stabilizer & Dual-mode Eraser labels
+    // 5-level Pen Stabilizer, Freehand Highlighter & Dual-mode Eraser labels
     document.getElementById('lbl-ink-colors').textContent = tr.ink.inkColors;
+    document.getElementById('lbl-pen-size').textContent = tr.ink.penSize;
     document.getElementById('lbl-stabilizer').textContent = tr.ink.stabilizer;
     document.getElementById('btn-stabilizer-toggle').title = tr.ink.stabilizerTip;
     document.getElementById('lbl-stabilizer-state').textContent = this.stabilizerEnabled ? tr.ink.stabOn : tr.ink.stabOff;
@@ -274,6 +295,10 @@ class AlasPdfViewerApp {
     document.getElementById('opt-stab-med').textContent = tr.ink.stabMed;
     document.getElementById('opt-stab-high').textContent = tr.ink.stabHigh;
     document.getElementById('opt-stab-vhigh').textContent = tr.ink.stabVeryHigh;
+    document.getElementById('lbl-hl-colors').textContent = tr.ink.hlColors;
+    document.getElementById('lbl-hl-opacity').textContent = tr.ink.hlOpacity;
+    document.getElementById('lbl-hl-width').textContent = tr.ink.hlWidth;
+    document.getElementById('highlight-subcontrols').title = tr.ink.hlTip;
     document.getElementById('lbl-eraser-mode').textContent = tr.ink.eraserMode;
     document.getElementById('btn-eraser-partial').textContent = tr.ink.eraserPartial;
     document.getElementById('btn-eraser-partial').title = tr.ink.eraserPartialTip;
@@ -437,12 +462,16 @@ class AlasPdfViewerApp {
     });
     const subbar = document.getElementById('ink-subbar');
     const drawGroup = document.getElementById('draw-subcontrols');
+    const hlGroup = document.getElementById('highlight-subcontrols');
     const eraserGroup = document.getElementById('eraser-subcontrols');
     const isDraw = tool === 'draw';
+    const isHl = tool === 'highlight';
     const isEraser = tool === 'eraser';
-    subbar.classList.toggle('hidden', !isDraw && !isEraser);
+    subbar.classList.toggle('hidden', !isDraw && !isHl && !isEraser);
     drawGroup.classList.toggle('hidden', !isDraw);
+    hlGroup.classList.toggle('hidden', !isHl);
     eraserGroup.classList.toggle('hidden', !isEraser);
+    document.getElementById('tool-color').value = isHl ? this.highlightColor : this.drawColor;
   }
 
   _syncInkControls() {
@@ -456,6 +485,34 @@ class AlasPdfViewerApp {
     stabSel.value = this.stabilizerStrength;
     stabSel.disabled = !this.stabilizerEnabled;
 
+    // Sync fine-grained pen width slider & dropdown
+    document.getElementById('draw-width-slider').value = String(this.strokeWidth);
+    document.getElementById('draw-width-val').textContent = `${this.strokeWidth.toFixed(1)}pt`;
+    const strokeSel = document.getElementById('tool-stroke');
+    const prevCustom = strokeSel.querySelector('option[data-custom-width="true"]');
+    const matchingOpt = [...strokeSel.options].find(
+      (o) => o.dataset.customWidth !== 'true' && Math.abs(Number(o.value) - this.strokeWidth) < 0.05
+    );
+    if (matchingOpt) {
+      if (prevCustom) prevCustom.remove();
+      strokeSel.value = matchingOpt.value;
+    } else {
+      const opt = prevCustom || document.createElement('option');
+      opt.dataset.customWidth = 'true';
+      opt.value = this.strokeWidth.toFixed(1);
+      opt.textContent = `${this.strokeWidth.toFixed(1)}pt`;
+      if (!prevCustom) strokeSel.appendChild(opt);
+      strokeSel.value = opt.value;
+    }
+
+    // Sync highlighter controls
+    document.getElementById('hl-opacity').value = String(this.highlightOpacity);
+    document.getElementById('hl-opacity-val').textContent = `${Math.round(this.highlightOpacity * 100)}%`;
+    document.getElementById('hl-width').value = String(this.highlightWidth);
+    document.querySelectorAll('#hl-swatches .ink-swatch').forEach((sw) => {
+      sw.classList.toggle('active', sw.dataset.hlColor.toLowerCase() === this.highlightColor.toLowerCase());
+    });
+
     document.querySelectorAll('#eraser-mode-switch .mode-opt').forEach((btn) => {
       const active = btn.dataset.eraserMode === this.eraserMode;
       btn.classList.toggle('active', active);
@@ -464,7 +521,7 @@ class AlasPdfViewerApp {
     document.getElementById('eraser-size').value = String(this.eraserSize);
 
     document.querySelectorAll('#ink-swatches .ink-swatch').forEach((sw) => {
-      sw.classList.toggle('active', sw.dataset.inkColor.toLowerCase() === this.overlay.color.toLowerCase());
+      sw.classList.toggle('active', sw.dataset.inkColor.toLowerCase() === this.drawColor.toLowerCase());
     });
   }
 
@@ -596,21 +653,77 @@ class AlasPdfViewerApp {
       });
     });
 
-    document.getElementById('tool-color').addEventListener('input', (e) => {
-      this.overlay.setColor(e.target.value);
+    document.getElementById('tool-color').addEventListener('input', async (e) => {
+      const val = e.target.value;
+      if (this.overlay.tool === 'highlight') {
+        this.highlightColor = val;
+        this.overlay.setHighlightColor(val);
+        await chrome.storage.local.set({ highlightColor: val });
+      } else {
+        this.drawColor = val;
+        this.overlay.setColor(val);
+        await chrome.storage.local.set({ drawColor: val });
+      }
       this._syncInkControls();
     });
-    document.getElementById('tool-stroke').addEventListener('change', (e) => this.overlay.setStrokeWidth(Number(e.target.value)));
+    document.getElementById('tool-stroke').addEventListener('change', async (e) => {
+      this.strokeWidth = Math.max(0.4, Math.min(14, Number(e.target.value) || 2.5));
+      this.overlay.setStrokeWidth(this.strokeWidth);
+      await chrome.storage.local.set({ strokeWidth: this.strokeWidth });
+      this._syncInkControls();
+    });
+    document.getElementById('draw-width-slider').addEventListener('input', (e) => {
+      this.strokeWidth = Math.max(0.4, Math.min(14, Number(e.target.value) || 2.5));
+      this.overlay.setStrokeWidth(this.strokeWidth);
+      this._syncInkControls();
+    });
+    document.getElementById('draw-width-slider').addEventListener('change', async () => {
+      await chrome.storage.local.set({ strokeWidth: this.strokeWidth });
+    });
     document.getElementById('tool-font-size').addEventListener('change', (e) => { this.overlay.fontSize = Number(e.target.value) || 15; });
 
-    // Pen Stabilizer & Dual-Mode Eraser sub-bar controls
+    // Pen Stabilizer, Freehand Highlighter & Dual-Mode Eraser sub-bar controls
     document.querySelectorAll('#ink-swatches .ink-swatch').forEach((sw) => {
-      sw.addEventListener('click', () => {
+      sw.addEventListener('click', async () => {
         const col = sw.dataset.inkColor;
+        this.drawColor = col;
         this.overlay.setColor(col);
         document.getElementById('tool-color').value = col;
+        await chrome.storage.local.set({ drawColor: col });
         this._syncInkControls();
       });
+    });
+
+    document.querySelectorAll('#hl-swatches .ink-swatch').forEach((sw) => {
+      sw.addEventListener('click', async () => {
+        const col = sw.dataset.hlColor;
+        this.highlightColor = col;
+        this.overlay.setHighlightColor(col);
+        document.getElementById('tool-color').value = col;
+        await chrome.storage.local.set({ highlightColor: col });
+        this._syncInkControls();
+      });
+    });
+
+    document.getElementById('hl-opacity').addEventListener('input', (e) => {
+      this.highlightOpacity = Math.max(0.1, Math.min(0.85, Number(e.target.value) || 0.35));
+      this.overlay.setHighlightOpacity(this.highlightOpacity);
+      this._syncInkControls();
+    });
+    document.getElementById('hl-opacity').addEventListener('change', async () => {
+      await chrome.storage.local.set({ highlightOpacity: this.highlightOpacity });
+    });
+
+    document.getElementById('hl-width').addEventListener('change', async (e) => {
+      this.highlightWidth = Math.max(6, Math.min(40, Number(e.target.value) || 16));
+      this.overlay.setHighlightWidth(this.highlightWidth);
+      await chrome.storage.local.set({ highlightWidth: this.highlightWidth });
+      this._syncInkControls();
+    });
+
+    document.getElementById('btn-hl-quick-eraser').addEventListener('click', () => {
+      this.overlay.setTool('eraser');
+      this._syncToolButtons('eraser');
     });
 
     document.getElementById('btn-stabilizer-toggle').addEventListener('click', async () => {
@@ -941,13 +1054,19 @@ class AlasPdfViewerApp {
           this.eraserSize = sizes[Math.max(0, Math.min(sizes.length - 1, curIdx + step))];
           this.overlay.setEraserRadius(this.eraserSize);
           this._syncInkControls();
+        } else if (this.overlay.tool === 'highlight') {
+          const hWidths = [6, 8, 10, 12, 16, 20, 24, 30, 40];
+          const curIdx = Math.max(0, hWidths.indexOf(this.highlightWidth));
+          this.highlightWidth = hWidths[Math.max(0, Math.min(hWidths.length - 1, curIdx + step))];
+          this.overlay.setHighlightWidth(this.highlightWidth);
+          this._syncInkControls();
         } else if (this.overlay.tool === 'draw') {
-          const widths = [1, 1.8, 2.5, 4, 6];
-          let curIdx = widths.findIndex((w) => Math.abs(w - this.overlay.strokeWidth) < 0.2);
-          if (curIdx < 0) curIdx = 2;
-          const nextW = widths[Math.max(0, Math.min(widths.length - 1, curIdx + step))];
-          this.overlay.setStrokeWidth(nextW);
-          document.getElementById('tool-stroke').value = String(nextW);
+          const widths = [0.4, 0.6, 0.8, 1, 1.2, 1.5, 1.8, 2, 2.5, 3, 3.5, 4, 5, 6, 8, 10, 12, 14];
+          let curIdx = widths.findIndex((w) => w >= this.strokeWidth - 0.05);
+          if (curIdx < 0) curIdx = widths.length - 1;
+          this.strokeWidth = widths[Math.max(0, Math.min(widths.length - 1, curIdx + step))];
+          this.overlay.setStrokeWidth(this.strokeWidth);
+          this._syncInkControls();
         }
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         this.overlay.deleteSelected();

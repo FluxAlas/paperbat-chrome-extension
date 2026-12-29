@@ -14,9 +14,10 @@ No external desktop app, no native host, no CLI binaries, and no server required
 - **Zero-Lag 60fps Virtualized Scrolling** — `IntersectionObserver` viewport windowing, LRU canvas cache (max 7 pages), instant off-screen render cancellation, and GPU-composited smooth zoom.
 - **Bilingual Persian & English (`فارسی` | `EN`)** — Live segmented language switcher in both Viewer and Popup synced across tabs, Dark Studio & Light Paper themes, Night PDF invert mode, and proper LTR-isolated canvas rendering so Persian PDFs render crisply without garbled glyphs.
 - **Xournal++-Grade Vector Stylus Ink**:
-  - Pure PDF vector Bezier paths (`1 J` round caps, `1 j` round joins, cubic `c` curves — zero rasterization).
+  - Pure PDF vector Bezier paths (`1 J` round caps, `1 j` round joins, cubic `c` curves — zero rasterization), crisp pencil cursor over the PDF page, and **18 fine-grained pen sizes (`0.4pt`–`14pt`) + `0.1pt` precision slider**.
   - **Zero-length dot bug fixed by default** — single-tap stylus dots (such as Persian letter dots) are saved as filled vector circles (`drawCircle` / closed Bezier `f`) so they render reliably in every PDF reader.
   - **5-Level Toggleable Pen Stabilizer** — `Very Low` *(default — subtle polish that preserves fine handwriting like Persian «س» teeth)*, `Low`, `Medium`, `High`, and `Very High` *(auto-snaps straight lines, circles/ellipses, triangles, and rectangles)*.
+- **Freehand Vector Highlighter (`U`)** — Works smoothly just like the Pen tool (`Shift` locks straight horizontal lines), with custom fluorescent color swatches, **adjustable opacity (`10%`–`85%`)**, marker width (`6pt`–`40pt`), PDF `/BM /Multiply` blend mode so black text stays sharp, and full Eraser / Select Ink compatibility.
 - **Dual-Mode Vector Eraser (`E`)** — Cute minimal eraser icon, live circular radius ring, hardware stylus eraser-tail support, single-gesture Undo, and two modes:
   1. **Area / Pixel Vector Eraser** — Geometrically splits vector strokes cleanly at the eraser boundary (true transparency over PDF backgrounds).
   2. **Whole-Stroke Eraser** — Deletes an entire vector stroke on contact (like Microsoft Edge PDF Reader).
