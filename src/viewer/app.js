@@ -39,7 +39,7 @@ function base64ToBytes(b64) {
 
 class AlasPdfViewerApp {
   constructor() {
-    this.lang = 'fa';
+    this.lang = 'en';
     this.theme = 'dark';
     this.paperInvert = false;
     this.stabilizerEnabled = true;
@@ -129,7 +129,7 @@ class AlasPdfViewerApp {
   async init() {
     const stored = await chrome.storage.local.get({
       theme: 'dark',
-      lang: 'fa',
+      lang: 'en',
       paperInvert: false,
       stabilizerEnabled: true,
       stabilizerStrength: 'very_low',
@@ -143,7 +143,7 @@ class AlasPdfViewerApp {
       eraserSize: 16,
     });
     this.theme = stored.theme || 'dark';
-    this.lang = stored.lang || 'fa';
+    this.lang = stored.lang || 'en';
     this.paperInvert = Boolean(stored.paperInvert);
     this.stabilizerEnabled = stored.stabilizerEnabled !== false;
     // Upgrade legacy default ('medium') once to new 'very_low' default so Persian handwriting teeth stay crisp

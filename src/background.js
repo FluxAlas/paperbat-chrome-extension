@@ -4,7 +4,7 @@
 const DEFAULT_SETTINGS = {
   enabled: true,
   theme: 'dark',
-  lang: 'fa',
+  lang: 'en',
   paperInvert: false,
 };
 

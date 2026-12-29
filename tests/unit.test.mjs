@@ -11,7 +11,8 @@ import { PDFDocument, PDFName } from 'pdf-lib';
 
 import { AnnotationStore } from '../src/viewer/annotationStore.js';
 import { savePdf, isWinAnsiSafe, mapPointToPdf } from '../src/viewer/pdfSaver.js';
-import { STRINGS } from '../src/i18n/strings.js';
+import { STRINGS, t as getStrings } from '../src/i18n/strings.js';
+import { compareVersions } from '../src/versionUtils.js';
 import {
   DEFAULT_PAGE_W,
   DEFAULT_PAGE_H,
@@ -244,6 +245,35 @@ test('Built dist/ bundle is 100% standalone, rebranded to AlasPDF, and CSP-compl
   assert.match(viewerCss, /\[data-tool="draw"\][^}]*cursor:\s*url\("data:image\/svg\+xml/s, 'Draw tool must use custom pencil SVG cursor');
   assert.match(viewerCss, /\[data-tool="highlight"\][^}]*cursor:\s*url\("data:image\/svg\+xml/s, 'Highlight tool must use custom highlighter SVG cursor');
   assert.match(viewerCss, /:not\(\[data-tool="select"\]\):not\(\[data-tool="select-region"\]\)[^{]*\{[^}]*pointer-events:\s*none\s*!important/s, 'Non-select tools must isolate child pointer-events & cursor');
+
+  // Verify English is default UI language & update checker exists in popup
+  assert.match(viewerHtml, /<html\s+lang="en"\s+dir="ltr">/i, 'viewer.html must default to English (en/ltr)');
+  const popupHtml = fs.readFileSync(path.join(distDir, 'popup.html'), 'utf8');
+  assert.match(popupHtml, /<html\s+lang="en"\s+dir="ltr">/i, 'popup.html must default to English (en/ltr)');
+  assert.match(popupHtml, /id="check-update-btn"/i, 'popup.html must include update check button');
+  assert.equal(getStrings().dir, 'ltr', 'Default i18n fallback must be English (ltr)');
+  assert.equal(getStrings('fa').dir, 'rtl', 'Persian i18n must remain rtl');
+
+  // Verify updater scripts exist for all platforms
+  for (const relScript of [
+    'scripts/install-linux.sh',
+    'scripts/update-linux.sh',
+    'scripts/uninstall-linux.sh',
+    'scripts/install-macos.sh',
+    'scripts/update-macos.sh',
+    'scripts/install-windows.ps1',
+    'scripts/update-windows.ps1',
+    'scripts/package-release.mjs',
+  ]) {
+    assert.equal(fs.existsSync(path.join(ROOT, relScript)), true, `Missing ${relScript}`);
+  }
+
+  // Verify SemVer ordering for alpha & stable releases
+  assert.ok(compareVersions('v0.1.0-alpha.2', 'v0.1.0-alpha.1') > 0);
+  assert.ok(compareVersions('v0.1.0-alpha.10', 'v0.1.0-alpha.2') > 0);
+  assert.ok(compareVersions('v0.1.0', 'v0.1.0-alpha.2') > 0);
+  assert.ok(compareVersions('v0.2.0', 'v0.1.0') > 0);
+  assert.equal(compareVersions('v0.1.0-alpha.2', '0.1.0-alpha.2'), 0);
 
   // Verify expanded fine-grained pen thickness options (>= 15 presets) + precision slider + freehand highlighter controls
   const strokeOptCount = (viewerHtml.match(/<select id="tool-stroke"[\s\S]*?<\/select>/i)?.[0].match(/<option\b/g) || []).length;

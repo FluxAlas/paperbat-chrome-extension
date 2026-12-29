@@ -19,11 +19,21 @@ fi
 mkdir -p "$TARGET_DIR"
 
 # Update files in-place without deleting TARGET_DIR itself so Chrome keeps the extension
-# across updates and restarts without losing its directory handle.
+# across updates and restarts without losing its directory handle or user settings.
 if command -v rsync >/dev/null 2>&1; then
   rsync -a --delete "$SRC_DIR/" "$TARGET_DIR/"
 else
   cp -a "$SRC_DIR/." "$TARGET_DIR/"
+fi
+
+# Install helper updater & uninstaller right alongside the permanent extension folder
+if [ -f "$SCRIPT_DIR/update-linux.sh" ]; then
+  cp "$SCRIPT_DIR/update-linux.sh" "$INSTALL_BASE/update.sh"
+  chmod +x "$INSTALL_BASE/update.sh"
+fi
+if [ -f "$SCRIPT_DIR/uninstall-linux.sh" ]; then
+  cp "$SCRIPT_DIR/uninstall-linux.sh" "$INSTALL_BASE/uninstall.sh"
+  chmod +x "$INSTALL_BASE/uninstall.sh"
 fi
 
 chmod -R u+rwX,go+rX "$TARGET_DIR"
@@ -34,19 +44,23 @@ if [ -z "$VERSION" ]; then
 fi
 
 echo "================================================================"
-echo "  AlasPDF (based on Paperbat) $VERSION — Installed Permanently"
+echo "  AlasPDF (based on Paperbat) v$VERSION — Installed Permanently"
 echo "================================================================"
 echo ""
-echo "Permanent folder:  $TARGET_DIR"
+echo "Permanent folder:   $TARGET_DIR"
+echo "Updater script:     $INSTALL_BASE/update.sh"
 echo "Fixed Extension ID: afolfnaahenmljpglmaobbagpopjdded"
 echo ""
-echo "Next steps in Google Chrome (one-time setup):"
+echo "One-time setup in Google Chrome:"
 echo "  1. Open: chrome://extensions"
 echo "  2. Enable 'Developer mode' (top-right)."
 echo "  3. If an older duplicate Paperbat/AlasPDF card exists (pointing to dist/), click 'Remove' on it first."
 echo "  4. Click 'Load unpacked' and select:"
 echo "       $TARGET_DIR"
 echo "  5. Click 'Details' -> enable 'Allow access to file URLs' (to open local PDFs)."
-echo "  6. Pin AlasPDF in the toolbar — it will stay installed across Chrome restarts."
+echo "  6. Pin AlasPDF in your Chrome toolbar."
 echo ""
-echo "To update to a newer version later: simply re-run this script and click Reload (↻) in chrome://extensions."
+echo "Easy future updates (zero re-loading, all settings kept):"
+echo "  Online:  $INSTALL_BASE/update.sh"
+echo "  Offline: $INSTALL_BASE/update.sh /path/to/AlasPDF-vX.Y.Z-chrome.zip"
+echo "  Then click Reload (↻) in chrome://extensions."

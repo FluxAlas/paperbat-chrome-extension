@@ -460,5 +460,5 @@ export const STRINGS = {
 };
 
 export function t(lang) {
-  return STRINGS[lang] || STRINGS.fa;
+  return STRINGS[lang] || STRINGS.en;
 }

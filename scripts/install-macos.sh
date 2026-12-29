@@ -2,7 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TARGET_DIR="$HOME/Library/Application Support/AlasPDF/extension"
+INSTALL_BASE="$HOME/Library/Application Support/AlasPDF"
+TARGET_DIR="$INSTALL_BASE/extension"
 
 if [ -f "$SCRIPT_DIR/extension/manifest.json" ]; then
   SRC_DIR="$SCRIPT_DIR/extension"
@@ -20,10 +21,19 @@ else
   cp -a "$SRC_DIR/." "$TARGET_DIR/"
 fi
 
+if [ -f "$SCRIPT_DIR/update-macos.sh" ]; then
+  cp "$SCRIPT_DIR/update-macos.sh" "$INSTALL_BASE/update.sh"
+  chmod +x "$INSTALL_BASE/update.sh"
+fi
+
 echo "AlasPDF installed permanently to:"
 echo "  $TARGET_DIR"
+echo "Updater saved to:"
+echo "  $INSTALL_BASE/update.sh"
 echo ""
 echo "One-time setup in Google Chrome:"
 echo "  1. Open chrome://extensions and enable 'Developer mode'."
 echo "  2. Click 'Load unpacked' and select: $TARGET_DIR"
 echo "  3. Click 'Details' -> enable 'Allow access to file URLs'."
+echo ""
+echo "Future updates: run \"$INSTALL_BASE/update.sh\" (or pass a release ZIP) and click Reload (↻)."

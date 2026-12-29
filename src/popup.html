@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="fa" dir="rtl">
+<html lang="en" dir="ltr">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -10,13 +10,13 @@
   <div class="popup">
     <header class="header">
       <div class="brand">
-        <img src="icons/icon-32.png" alt="AlasPDF" width="26" height="26" />
+        <img src="icons/icon-32.png" alt="AlasPDF" width="28" height="28" />
         <div>
           <div class="brand-name">AlasPDF</div>
           <div class="brand-sub" id="subtitle">based on Paperbat</div>
         </div>
       </div>
-      <span class="badge ok" id="standalone-badge">Offline</span>
+      <span class="badge ok" id="standalone-badge">Standalone</span>
     </header>
 
     <section class="controls">
@@ -26,10 +26,10 @@
       </label>
 
       <div class="btn-pair">
-        <button type="button" class="chip-btn" id="theme-toggle">Dark</button>
+        <button type="button" class="chip-btn" id="theme-toggle">Dark Studio</button>
         <div class="lang-switch" id="lang-switch" role="group" aria-label="Language">
+          <button type="button" class="lang-opt active" data-lang="en">English</button>
           <button type="button" class="lang-opt" data-lang="fa">فارسی</button>
-          <button type="button" class="lang-opt" data-lang="en">English</button>
         </div>
       </div>
     </section>
@@ -39,7 +39,15 @@
       <button type="button" class="secondary-btn" id="open-current-btn">Open Current Tab PDF</button>
     </section>
 
-    <footer class="footer" id="footer-hint">v1.2.0 · 100% Standalone &amp; Offline</footer>
+    <section class="update-box" id="update-box">
+      <div class="update-row">
+        <span class="version-pill" id="version-pill">v0.1.0-alpha.2</span>
+        <button type="button" class="link-btn" id="check-update-btn">Check for updates</button>
+      </div>
+      <div class="update-status hidden" id="update-status"></div>
+    </section>
+
+    <footer class="footer" id="footer-hint">100% Standalone &amp; Offline</footer>
   </div>
   <script src="popup.js"></script>
 </body>

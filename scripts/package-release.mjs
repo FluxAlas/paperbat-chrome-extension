@@ -38,7 +38,15 @@ const stagingBundleDir = path.join(stagingBundleParent, bundleRootName);
 fs.mkdirSync(path.join(stagingBundleDir, 'extension'), { recursive: true });
 fs.cpSync(distDir, path.join(stagingBundleDir, 'extension'), { recursive: true });
 
-for (const scriptName of ['install-linux.sh', 'uninstall-linux.sh', 'install-macos.sh', 'install-windows.ps1']) {
+for (const scriptName of [
+  'install-linux.sh',
+  'update-linux.sh',
+  'uninstall-linux.sh',
+  'install-macos.sh',
+  'update-macos.sh',
+  'install-windows.ps1',
+  'update-windows.ps1',
+]) {
   const src = path.join(root, 'scripts', scriptName);
   const dest = path.join(stagingBundleDir, scriptName);
   fs.copyFileSync(src, dest);

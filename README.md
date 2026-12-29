@@ -1,71 +1,121 @@
+<p align="center">
+  <img src="./src/icons/icon-128.png" alt="AlasPDF Logo" width="88" height="88" />
+</p>
+
 # AlasPDF (based on Paperbat)
 
 A **100% standalone**, lightweight, 60fps PDF Reader & Vector Stylus Editor Chrome Extension (MV3), inspired by [Paperbat](https://github.com/TargetZero1/paperbat) and [Xournal++](https://xournalpp.github.io/).
 
-No external desktop app, no native host, no CLI binaries, and no server required — just build and load into Google Chrome on **Linux, Windows, or macOS**.
+No external desktop app, no native host, no CLI binaries, and no server required — just download and install in Google Chrome on **Linux, Windows, or macOS**.
 
-> **فارسی:** **AlasPDF (بر پایه‌ی Paperbat)** یک اکستنشن **۱۰۰٪ مستقل**، فوق‌سبک و ۶۰ فریم نمایشگر و ویرایشگر PDF برای Google Chrome است — بدون نیاز به نصب هیچ برنامه یا سرور جانبی روی سیستم‌عامل.
+> **فارسی:** **AlasPDF (بر پایه‌ی Paperbat)** یک اکستنشن **۱۰۰٪ مستقل**، فوق‌سبک و ۶۰ فریم نمایشگر و ویرایشگر PDF برای Google Chrome است — بدون نیاز به نصب هیچ برنامه یا سرور جانبی روی سیستم‌عامل. (زبان پیش‌فرض انگلیسی است و در هر لحظه می‌توانید به فارسی سوئیچ کنید.)
 
 ---
 
 ## Features / امکانات
 
-- **100% Standalone & Offline** — Everything runs natively inside Chrome using **PDF.js** (Web Worker + bundled `cmaps/` & `standard_fonts/`) and **pdf-lib**. Zero external binaries, zero `nativeMessaging`, zero network requests.
+- **100% Standalone & Offline** — Runs natively inside Chrome using **PDF.js** (Web Worker + bundled `cmaps/` & `standard_fonts/`) and **pdf-lib**. Zero external binaries, zero `nativeMessaging`, zero background tracking.
 - **Zero-Lag 60fps Virtualized Scrolling** — `IntersectionObserver` viewport windowing, LRU canvas cache (max 7 pages), instant off-screen render cancellation, and GPU-composited smooth zoom.
-- **Bilingual Persian & English (`فارسی` | `EN`)** — Live segmented language switcher in both Viewer and Popup synced across tabs, Dark Studio & Light Paper themes, Night PDF invert mode, and proper LTR-isolated canvas rendering so Persian PDFs render crisply without garbled glyphs.
+- **English (Default) & Persian (`EN` | `فارسی`) UI** — Live language switcher in Viewer & Popup synced across tabs, Dark Studio & Light Paper themes, Night PDF invert mode, and LTR-isolated canvas rendering so Persian/Arabic PDFs render crisply without garbled glyphs.
 - **Xournal++-Grade Vector Stylus Ink**:
-  - Pure PDF vector Bezier paths (`1 J` round caps, `1 j` round joins, cubic `c` curves — zero rasterization), crisp pencil cursor over the PDF page, and **18 fine-grained pen sizes (`0.4pt`–`14pt`) + `0.1pt` precision slider**.
+  - Pure PDF vector Bezier paths (`1 J` round caps, `1 j` round joins, cubic `c` curves — zero rasterization), custom pencil cursor over the PDF page, and **18 fine-grained pen sizes (`0.4pt`–`14pt`) + `0.1pt` precision slider**.
   - **Zero-length dot bug fixed by default** — single-tap stylus dots (such as Persian letter dots) are saved as filled vector circles (`drawCircle` / closed Bezier `f`) so they render reliably in every PDF reader.
   - **5-Level Toggleable Pen Stabilizer** — `Very Low` *(default — subtle polish that preserves fine handwriting like Persian «س» teeth)*, `Low`, `Medium`, `High`, and `Very High` *(auto-snaps straight lines, circles/ellipses, triangles, and rectangles)*.
-- **Freehand Vector Highlighter (`U`)** — Works smoothly just like the Pen tool (`Shift` locks straight horizontal lines), with custom fluorescent color swatches, **adjustable opacity (`10%`–`85%`)**, marker width (`6pt`–`40pt`), PDF `/BM /Multiply` blend mode so black text stays sharp, and full Eraser / Select Ink compatibility.
-- **Dual-Mode Vector Eraser (`E`)** — Cute minimal eraser icon, live circular radius ring, hardware stylus eraser-tail support, single-gesture Undo, and two modes:
-  1. **Area / Pixel Vector Eraser** — Geometrically splits vector strokes cleanly at the eraser boundary (true transparency over PDF backgrounds).
+- **Freehand Vector Highlighter (`U`)** — Works smoothly just like the Pen tool (`Shift` locks straight horizontal lines), with fluorescent swatches, **adjustable opacity (`10%`–`85%`)**, marker width (`6pt`–`40pt`), PDF `/BM /Multiply` blend mode so black text stays crisp, and full Eraser / Select Ink compatibility.
+- **Dual-Mode Vector Eraser (`E`)** — Minimal SVG eraser icon, live circular radius ring, hardware stylus eraser-tail support, single-gesture Undo, and two modes:
+  1. **Area / Pixel Vector Eraser** — Geometrically splits vector strokes cleanly at the eraser boundary.
   2. **Whole-Stroke Eraser** — Deletes an entire vector stroke on contact (like Microsoft Edge PDF Reader).
 - **Xournal++-Style Select & Move Tool (`G`)** — Drag a marquee box (or click strokes) to select handwritten words, dots, shapes, text, stamps, or images together; drag to move, corner-resize, recolor, duplicate (`Ctrl+D`), nudge with arrow keys, or delete as a group.
-- **True Live Shape Previews** — Drawing Circle/Ellipse (`Shift` for perfect circle), Rectangle (`Shift` for square), Line, or Arrow renders the actual live vector shape as you drag.
-- **Standalone In-Browser Tools** — Compress PDF, Export to Word (`.docx` with RTL support) / Markdown (`.md`) / HTML (`.html`) / Plain Text (`.txt`), Diagonal Watermark (EN & FA), Bates / Headers / Page Numbers, Sanitize Metadata, Offline Extractive Summary, Print Preflight Audit (0–100), Signature Studio (Draw / Type / Photo Cutout), Organize Pages (reorder, rotate, duplicate, delete, insert blank, merge, extract), AcroForm filling, Bookmarks, and Find (`Ctrl+F`).
+- **True Live Shape Previews** — Circle/Ellipse (`Shift` for perfect circle), Rectangle (`Shift` for square), Line, and Arrow render the real live vector shape as you drag.
+- **Standalone In-Browser Pro Tools** — Compress PDF, Export to Word (`.docx` with RTL support) / Markdown (`.md`) / HTML (`.html`) / Plain Text (`.txt`), Diagonal Watermark (EN & FA), Bates / Headers / Page Numbers, Sanitize Metadata, Offline Extractive Summary, Print Preflight Audit (0–100), Signature Studio (Draw / Type / Photo Cutout), Organize Pages, AcroForm filling, Bookmarks, and Find (`Ctrl+F`).
 
 ---
 
-## Install Permanently / نصب دائمی (Any OS)
+## Installation Guide (Linux, Windows & macOS)
 
-### From Release Download (Recommended — No Node.js Needed)
-Download `AlasPDF-v0.1.0-alpha.1-chrome.zip` from **Releases**, extract it, and follow [INSTALL.md](./INSTALL.md):
-- **Linux:** `./install-linux.sh` → installs permanently into `~/.local/share/alaspdf/extension`
-- **macOS:** `./install-macos.sh` → installs permanently into `~/Library/Application Support/AlasPDF/extension`
-- **Windows:** `powershell -ExecutionPolicy Bypass -File .\install-windows.ps1` → installs permanently into `%LOCALAPPDATA%\AlasPDF\extension`
+> **No Node.js, Git, or build tools required!** Download `AlasPDF-v*-chrome.zip` from the **Releases** page and follow the 3 steps below. (See [INSTALL.md](./INSTALL.md) for the full bilingual step-by-step guide.)
 
-Then open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, select the permanent folder above, and enable **Allow access to file URLs** in **Details**.
+### Step 1 — Run the Permanent Installer for Your OS
+Unzip `AlasPDF-v*-chrome.zip`, then run the installer script so AlasPDF is placed in a **permanent OS folder** (never in `Downloads` or temp folders, so Chrome never drops it on restart):
 
-### Build & Install from Source
+- **Linux:**
+  ```bash
+  ./install-linux.sh
+  ```
+  Installs to `~/.local/share/alaspdf/extension` and places the updater at `~/.local/share/alaspdf/update.sh`.
+- **macOS:**
+  ```bash
+  ./install-macos.sh
+  ```
+  Installs to `~/Library/Application Support/AlasPDF/extension` and places the updater at `~/Library/Application Support/AlasPDF/update.sh`.
+- **Windows (PowerShell):**
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\install-windows.ps1
+  ```
+  Installs to `%LOCALAPPDATA%\AlasPDF\extension` (and copies the folder path to your clipboard) and places the updater at `%LOCALAPPDATA%\AlasPDF\update.ps1`.
+
+### Step 2 — Load Once in Google Chrome
+1. Open `chrome://extensions` in Google Chrome.
+2. Turn on **Developer mode** (top-right toggle).
+3. Click **Load unpacked** and choose the permanent folder printed by the installer:
+   - Linux: `~/.local/share/alaspdf/extension` *(press `Ctrl+H` in the file picker to show `.local`)*
+   - macOS: `~/Library/Application Support/AlasPDF/extension`
+   - Windows: `%LOCALAPPDATA%\AlasPDF\extension` *(simply paste from clipboard)*
+4. Click **Details** on **AlasPDF (based on Paperbat)** and turn on **Allow access to file URLs** so local PDFs open directly in AlasPDF.
+5. Click the puzzle icon in Chrome's toolbar and **Pin** AlasPDF. You can safely delete the downloaded `.zip` afterwards!
+
+---
+
+## How Updates Work (Zero-Friction In-Place Architecture)
+
+AlasPDF is engineered so updating to new versions **never requires clicking `Load unpacked` again and never loses your settings**:
+
+1. **Permanent Extension ID (`afolfnaahenmljpglmaobbagpopjdded`)** — Embedded via a fixed public `"key"` in `manifest.json`, so Chrome always maps every update to the exact same extension profile and preserves all your preferences (`chrome.storage.local`: language, theme, pen width, stabilizer preset, highlighter opacity, eraser mode).
+2. **Fixed Permanent App-Data Directory** — Installed outside `Downloads` and outside any source repo (`~/.local/share/alaspdf/extension`, `~/Library/Application Support/AlasPDF/extension`, or `%LOCALAPPDATA%\AlasPDF\extension`).
+3. **In-Place Atomic File Updates + SHA-256 Verification** — The updater replaces files inside the permanent folder without deleting the directory inode, and verifies `SHA256SUMS.txt` before applying online downloads.
+4. **Built-in Update Checker in Popup** — Click **Check for updates** in the AlasPDF toolbar popup at any time to see if a newer release is available on GitHub (on-demand only — zero background network traffic).
+
+### Updating in 1 Command
+
+| OS | Automatic Online Update (GitHub Releases) | Offline Update (from a downloaded `.zip`) |
+|---|---|---|
+| **Linux** | `~/.local/share/alaspdf/update.sh` | `~/.local/share/alaspdf/update.sh ~/Downloads/AlasPDF-vX.Y.Z-chrome.zip` |
+| **macOS** | `"$HOME/Library/Application Support/AlasPDF/update.sh"` | `"$HOME/Library/Application Support/AlasPDF/update.sh" ~/Downloads/AlasPDF-vX.Y.Z-chrome.zip` |
+| **Windows** | `powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\AlasPDF\update.ps1"` | `powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\AlasPDF\update.ps1" -ZipPath "$env:USERPROFILE\Downloads\AlasPDF-vX.Y.Z-chrome.zip"` |
+
+After running the updater (or re-running the new release's `install-*` script), simply open `chrome://extensions` and click **Reload (↻)** on **AlasPDF** (or restart Chrome).
+
+*(Note: Once published on the Chrome Web Store, Chrome updates AlasPDF automatically in the background using the included `*-webstore.zip` package.)*
+
+---
+
+## Build & Package from Source (For Developers)
+
 ```bash
 npm install
-npm run build
-npm run install:local   # Linux: installs permanently to ~/.local/share/alaspdf/extension
+npm run build           # Atomic in-place build -> dist/
+npm test                # Run full unit & regression test suite
+npm run install:local   # Linux: install/update permanently in ~/.local/share/alaspdf/extension
+npm run release:pack    # Build standalone .zip, signed .crx, Web Store .zip & SHA256SUMS.txt
 ```
-
-### Package a Release Bundle
-```bash
-npm run build
-npm run release:pack    # Builds standalone .zip, signed .crx, Web Store .zip & SHA256SUMS.txt
-```
-
-### راهنمای سریع فارسی
-1. فایل `AlasPDF-v0.1.0-alpha.1-chrome.zip` را از بخش Releases دانلود و اکسترکت کنید.
-2. اسکریپت نصب سیستم‌عامل خود را اجرا کنید (در لینوکس: `./install-linux.sh`) تا افزونه در پوشه‌ی دائمی (`~/.local/share/alaspdf/extension`) کپی شود.
-3. در Chrome به `chrome://extensions` بروید، **Developer mode** را روشن کنید، نسخه‌های قدیمی‌تر/تکراری را در صورت وجود **Remove** کنید و از طریق **Load unpacked** پوشه‌ی دائمی بالا را انتخاب کنید.
-4. در **Details** گزینه‌ی **Allow access to file URLs** را روشن کنید. (جزئیات کامل در [INSTALL.md](./INSTALL.md))
 
 ---
 
-## Tests
+## راهنمای سریع نصب و آپدیت (فارسی)
 
-```bash
-npm test
-```
+1. فایل `AlasPDF-v*-chrome.zip` را از بخش **Releases** دانلود و اکسترکت کنید (نیازی به Node.js یا Git نیست).
+2. اسکریپت نصب سیستم‌عامل خود را اجرا کنید تا افزونه در پوشه‌ی دائمی نصب شود:
+   - **Linux:** `./install-linux.sh` ← نصب در `~/.local/share/alaspdf/extension`
+   - **Windows:** روی `install-windows.ps1` راست‌کلیک کرده و **Run with PowerShell** را بزنید ← نصب در `%LOCALAPPDATA%\AlasPDF\extension`
+   - **macOS:** `./install-macos.sh` ← نصب در `~/Library/Application Support/AlasPDF/extension`
+3. فقط **یک بار** در Chrome به `chrome://extensions` بروید، **Developer mode** را روشن کنید، روی **Load unpacked** بزنید و پوشه‌ی دائمی بالا را انتخاب کنید؛ سپس در **Details** گزینه‌ی **Allow access to file URLs** را روشن کنید.
+4. **برای آپدیت به نسخه‌های بعدی (بدون از دست رفتن تنظیمات و بدون نیاز به Load unpacked مجدد):**
+   - آنلاین (با یک دستور): `~/.local/share/alaspdf/update.sh` (در ویندوز `update.ps1`)
+   - آفلاین (از فایل ZIP جدید): `~/.local/share/alaspdf/update.sh ~/Downloads/AlasPDF-vX.Y.Z-chrome.zip`
+   - سپس در `chrome://extensions` فقط روی **Reload (↻)** کلیک کنید. (جزئیات کامل در [INSTALL.md](./INSTALL.md))
 
 ---
 
 ## License
 
-MIT — see [LICENSE](./LICENSE). Design palette and app icons are adapted from [Paperbat](https://github.com/TargetZero1/paperbat) (MIT).
+MIT — see [LICENSE](./LICENSE). Design palette inspired by [Paperbat](https://github.com/TargetZero1/paperbat) (MIT).
