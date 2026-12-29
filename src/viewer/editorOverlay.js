@@ -115,6 +115,7 @@ export class EditorOverlayManager {
     this.pendingStamp = { text: 'APPROVED', color: '#16a34a' };
     this.pendingImage = null;
     this.pendingMath = null;
+    this._activeInlineEditor = null;
 
     // Multi-object selection (Xournal++ style): { pageId, ids: Set<string> } | null
     this.selection = null;
@@ -373,6 +374,7 @@ export class EditorOverlayManager {
   }
 
   clearSlots() {
+    this.discardActiveEditor();
     for (const st of this.pages.values()) {
       this._releasePageCanvases(st);
     }
@@ -1211,8 +1213,12 @@ export class EditorOverlayManager {
       if (this.tool === 'math-place' && this.pendingMath) {
         e.preventDefault();
         const { vw, vh } = this._getPageDims(pageId);
-        const w = Math.max(0.05, Math.min(0.86, (this.pendingMath.widthPt || 140) / vw));
-        const h = Math.max(0.025, Math.min(0.65, (this.pendingMath.heightPt || 44) / vh));
+        // Scale (w, h) uniformly so wide/tall equations never distort aspect ratio in PDF export
+        let w = Math.max(0.04, (this.pendingMath.widthPt || 140) / vw);
+        let h = Math.max(0.02, (this.pendingMath.heightPt || 44) / vh);
+        const fit = Math.min(1, 0.86 / w, 0.65 / h);
+        w *= fit;
+        h *= fit;
         const ann = this.store.addAnnotation(pageId, {
           type: 'math',
           x: Math.max(0, Math.min(1 - w, nx - w * 0.5)),
@@ -1984,6 +1990,27 @@ export class EditorOverlayManager {
     overlay.addEventListener('pointercancel', onUp);
   }
 
+  hasActiveEditorWithDraft() {
+    const ed = this._activeInlineEditor;
+    if (!ed || !ed.ta || !ed.ta.isConnected) return false;
+    return ed.ta.value.trim() !== ed.initialText.trim();
+  }
+
+  commitActiveEditor() {
+    const ed = this._activeInlineEditor;
+    if (ed && typeof ed.commit === 'function') {
+      ed.commit();
+    }
+  }
+
+  discardActiveEditor() {
+    const ed = this._activeInlineEditor;
+    this._activeInlineEditor = null;
+    if (ed && typeof ed.discard === 'function') {
+      ed.discard();
+    }
+  }
+
   _createInlineTextAt(pageId, overlay, nx, ny) {
     const labels = this.getLabels();
     const ta = document.createElement('textarea');
@@ -1998,9 +2025,16 @@ export class EditorOverlayManager {
     ta.focus();
 
     let committed = false;
+    const discard = () => {
+      committed = true;
+      if (this._activeInlineEditor?.ta === ta) this._activeInlineEditor = null;
+      ta.removeEventListener('blur', commit);
+      ta.remove();
+    };
     const commit = () => {
       if (committed) return;
       committed = true;
+      if (this._activeInlineEditor?.ta === ta) this._activeInlineEditor = null;
       const val = ta.value.trim();
       ta.remove();
       if (val) {
@@ -2021,12 +2055,12 @@ export class EditorOverlayManager {
         this.setTool('select');
       }
     };
+    this._activeInlineEditor = { ta, initialText: '', commit, discard };
 
     ta.addEventListener('blur', commit);
     ta.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
-        committed = true;
-        ta.remove();
+        discard();
       } else if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
         ev.preventDefault();
         commit();
@@ -2048,9 +2082,16 @@ export class EditorOverlayManager {
     ta.select();
 
     let done = false;
+    const discard = () => {
+      done = true;
+      if (this._activeInlineEditor?.ta === ta) this._activeInlineEditor = null;
+      ta.removeEventListener('blur', commit);
+      ta.remove();
+    };
     const commit = () => {
       if (done) return;
       done = true;
+      if (this._activeInlineEditor?.ta === ta) this._activeInlineEditor = null;
       const val = ta.value.trim();
       ta.remove();
       if (!val) {
@@ -2063,11 +2104,11 @@ export class EditorOverlayManager {
       }
       this.renderPage(pageId);
     };
+    this._activeInlineEditor = { ta, initialText: ann.text || '', commit, discard };
     ta.addEventListener('blur', commit);
     ta.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
-        done = true;
-        ta.remove();
+        discard();
       }
     });
   }
@@ -2084,9 +2125,16 @@ export class EditorOverlayManager {
     ta.focus();
 
     let done = false;
+    const discard = () => {
+      done = true;
+      if (this._activeInlineEditor?.ta === ta) this._activeInlineEditor = null;
+      ta.removeEventListener('blur', commit);
+      ta.remove();
+    };
     const commit = () => {
       if (done) return;
       done = true;
+      if (this._activeInlineEditor?.ta === ta) this._activeInlineEditor = null;
       const val = ta.value.trim();
       ta.remove();
       if (val) {
@@ -2101,11 +2149,11 @@ export class EditorOverlayManager {
         this.setTool('select');
       }
     };
+    this._activeInlineEditor = { ta, initialText: '', commit, discard };
     ta.addEventListener('blur', commit);
     ta.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
-        done = true;
-        ta.remove();
+        discard();
       } else if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
         ev.preventDefault();
         commit();

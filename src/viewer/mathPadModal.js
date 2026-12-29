@@ -80,6 +80,7 @@ export class MathPadModal {
     this.toast = toast || (() => {});
     this.modal = null;
     this._dlAbort = null;
+    this._openSeq = 0;
     this._cleanupFns = [];
   }
 
@@ -89,7 +90,9 @@ export class MathPadModal {
    */
   async open({ editTarget = null, initialLatex = '' } = {}) {
     if (this.modal) this.close();
+    const myOpenSeq = ++this._openSeq;
     await this.ocrManager.ready();
+    if (myOpenSeq !== this._openSeq) return;
 
     const tr = this.getLabels();
     const mt = tr.mathPad;
@@ -175,7 +178,7 @@ export class MathPadModal {
               <span class="math-pane-label" id="mp-lbl-preview"></span>
               <span class="math-preview-status" id="mp-preview-status"></span>
             </div>
-            <div class="math-preview-stage transparent-checker" id="mp-preview-stage">
+            <div class="math-preview-stage transparent-checker" id="mp-preview-stage" dir="ltr">
               <div class="math-preview-inner" id="mp-preview-inner"></div>
             </div>
 
@@ -183,7 +186,7 @@ export class MathPadModal {
               <div class="math-style-group">
                 <span class="subbar-label" id="mp-lbl-color"></span>
                 <div class="swatch-row" id="mp-color-swatches"></div>
-                <input type="color" id="mp-color-picker" value="${initColor}" class="mini-color" />
+                <input type="color" id="mp-color-picker" class="mini-color" />
               </div>
               <div class="math-style-group">
                 <span class="subbar-label" id="mp-lbl-size"></span>
@@ -238,6 +241,7 @@ export class MathPadModal {
     let transparentBg = initTransparent;
     const swatchRow = modal.querySelector('#mp-color-swatches');
     const colorPicker = modal.querySelector('#mp-color-picker');
+    colorPicker.value = initColor;
     for (const col of INK_COLORS) {
       const b = document.createElement('button');
       b.type = 'button';
@@ -298,8 +302,10 @@ export class MathPadModal {
     updateBgStageStyle();
 
     let previewTimer = null;
+    let previewSeq = 0;
     const refreshPreview = () => {
       clearTimeout(previewTimer);
+      const mySeq = ++previewSeq;
       previewTimer = setTimeout(async () => {
         const tex = latexInput.value.trim();
         if (!tex) {
@@ -309,17 +315,32 @@ export class MathPadModal {
         }
         try {
           const mr = await loadMathRenderer();
+          if (mySeq !== previewSeq) return;
           const res = mr.latexToSvgString(tex, { color: inkColor, displayMode: true });
           const parsed = new DOMParser().parseFromString(res.svg, 'image/svg+xml');
+          const parseErr = parsed.querySelector('parsererror');
           const svgNode = parsed.documentElement;
           previewInner.textContent = '';
-          if (svgNode && svgNode.tagName.toLowerCase() === 'svg') {
-            svgNode.style.fontSize = `${Math.round(fontSizePt * 0.95)}px`;
-            previewInner.appendChild(document.importNode(svgNode, true));
+          if (parseErr || !svgNode || svgNode.tagName.toLowerCase() !== 'svg') {
+            previewStatus.textContent = mt.previewError || 'Invalid formula SVG';
+            previewStatus.classList.add('is-err');
+            previewStatus.classList.remove('is-warn');
+            return;
           }
-          previewStatus.textContent = transparentBg ? mt.bgTransparentTag : mt.bgSolidTag;
+          svgNode.style.fontSize = `${Math.round(fontSizePt * 0.95)}px`;
+          previewInner.appendChild(document.importNode(svgNode, true));
+          if (res.hasError) {
+            previewStatus.textContent = mt.latexSyntaxWarn || 'LaTeX syntax warning';
+            previewStatus.classList.add('is-warn');
+            previewStatus.classList.remove('is-err');
+          } else {
+            previewStatus.textContent = transparentBg ? mt.bgTransparentTag : mt.bgSolidTag;
+            previewStatus.classList.remove('is-warn', 'is-err');
+          }
         } catch (err) {
-          previewStatus.textContent = err?.message || 'LaTeX syntax error';
+          if (mySeq === previewSeq) {
+            previewStatus.textContent = err?.message || 'LaTeX syntax error';
+          }
         }
       }, 90);
     };
@@ -875,7 +896,6 @@ export class MathPadModal {
       }
       return bridgeOn || Boolean(readyPackId);
     };
-    await refreshModelBanner();
 
     dlBtn.addEventListener('click', async () => {
       if (this._dlAbort) {
@@ -884,13 +904,14 @@ export class MathPadModal {
         return;
       }
       const targetPackId = this.ocrManager.getActiveMathPackId();
-      this._dlAbort = new AbortController();
+      const ctrl = new AbortController();
+      this._dlAbort = ctrl;
       dlBtn.textContent = tr.cancel;
       dlProgWrap.classList.remove('hidden');
       dlProgText.classList.remove('hidden');
       try {
         await this.ocrManager.downloadPack(targetPackId, {
-          signal: this._dlAbort.signal,
+          signal: ctrl.signal,
           onProgress: (p) => {
             dlProgFill.style.width = `${p.percent}%`;
             const mbDone = (p.loadedBytes / 1048576).toFixed(1);
@@ -900,11 +921,11 @@ export class MathPadModal {
         });
         this.toast(mt.downloadDoneToast, 'ok');
       } catch (err) {
-        if (!this._dlAbort?.signal?.aborted) {
+        if (!ctrl.signal.aborted) {
           this.toast(err?.message || 'Download failed', 'err');
         }
       } finally {
-        this._dlAbort = null;
+        if (this._dlAbort === ctrl) this._dlAbort = null;
         dlProgWrap.classList.add('hidden');
         dlProgText.classList.add('hidden');
         await refreshModelBanner();
@@ -1028,6 +1049,10 @@ export class MathPadModal {
         this.close();
       }
     });
+
+    if (this.modal === modal) {
+      await refreshModelBanner();
+    }
   }
 
   close() {

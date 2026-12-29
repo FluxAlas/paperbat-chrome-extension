@@ -6,10 +6,23 @@ import { savePdf, extractEditableStateFromPdf } from './pdfSaver.js';
 import {
   rememberFileHandle,
   recallFileHandle,
+  forgetFileHandle,
   ensureReadWritePermission,
+  verifyFileHandleExists,
   writeBytesToFileHandle,
+  canonicalizeLocalFileUrl,
+  sanitizeSuggestedFilename,
+  computeBufferFingerprint,
+  computeFileFingerprint,
+  fingerprintsMatch,
+  addTrustedDir,
+  listTrustedDirs,
+  removeTrustedDir,
+  resolveFileInTrustedDirs,
 } from './fileHandleStore.js';
 import { OrganizeView } from './organizeView.js';
+import { PageInsertModal } from './pageInsertModal.js';
+import { buildTemplatePdfBytes } from './paperTemplates.js';
 import { SignatureModal } from './signatureModal.js';
 import { FindController } from './findController.js';
 import {
@@ -54,6 +67,18 @@ function base64ToBytes(b64) {
   return out;
 }
 
+function extractFilenameFromUrl(fileUrl) {
+  const raw = String(fileUrl || '').split('/').pop()?.split('?')[0]?.split('#')[0] || 'document.pdf';
+  let name = raw;
+  try {
+    name = decodeURIComponent(raw);
+  } catch {
+    name = raw;
+  }
+  if (!name.toLowerCase().endsWith('.pdf')) name += '.pdf';
+  return name;
+}
+
 class AlasPdfViewerApp {
   constructor() {
     this.lang = 'en';
@@ -75,12 +100,18 @@ class AlasPdfViewerApp {
     this.sourceUrl = '';
     this.fileName = 'document.pdf';
     this.fileHandle = null;
+    this._originFingerprint = null;
     this.rawByteLength = 0;
 
     this._thumbObserver = null;
     this._thumbsDirty = false;
+    this._bookmarksDirty = false;
     this._commentsDirty = false;
     this._commentsTimer = null;
+    this._isSaving = false;
+    this._pendingOrganizeRefresh = null;
+    this._editingBookmarkId = null;
+    this._commitBookmarkRenameFn = null;
     this.toolbarConfig = createDefaultToolbarConfig();
     this._activePopover = null;
     this._propsPopoverOpen = false;
@@ -127,10 +158,8 @@ class AlasPdfViewerApp {
       renderer: this.renderer,
       getLabels: () => getStrings(this.lang),
       onApplyChanges: () => {
-        this.overlay.clearSlots();
-        this.renderer.rebuildSlots();
-        this._renderThumbnails();
-        this._updatePageInfo();
+        this._pendingOrganizeRefresh = null;
+        this._syncAfterPageStructureChange();
       },
       onMergeFile: async (file) => {
         const bytes = new Uint8Array(await file.arrayBuffer());
@@ -142,6 +171,33 @@ class AlasPdfViewerApp {
         const out = await savePdf({ sourcePdfBuffers: this.renderer.sourceBuffers, store: subStore });
         this._triggerDownload(out, `extracted-${this.fileName}`, 'application/pdf');
         this.toast(getStrings(this.lang).savedToast, 'ok');
+      },
+      onRequestInsertPage: (afterPageId, onDone) => {
+        this._pendingOrganizeRefresh = onDone;
+        this.pageInsertModal.open({ defaultPosition: 'after', anchorPageId: afterPageId });
+      },
+      onWarnLastPage: () => this.toast(getStrings(this.lang).pages.cannotDeleteLastToast, 'err'),
+    });
+
+    this.pageInsertModal = new PageInsertModal({
+      getLabels: () => getStrings(this.lang),
+      getCurrentPageInfo: (anchorPageId = null) => {
+        const idx = anchorPageId ? this.store.getPageIndex(anchorPageId) : (this.renderer.currentPage - 1);
+        const safeIdx = idx >= 0 ? idx : Math.max(0, this.renderer.currentPage - 1);
+        const p = this.store.pages[safeIdx] || this.store.pages[0];
+        const dims = p ? this.store.getEffectiveDimensions(p) : { widthPt: 595.28, heightPt: 841.89 };
+        return {
+          pageId: p?.id || null,
+          pageNumber: safeIdx + 1,
+          widthPt: dims.widthPt,
+          heightPt: dims.heightPt,
+        };
+      },
+      onInsert: async (spec) => {
+        await this._handlePageInsert(spec);
+      },
+      onCancel: () => {
+        this._pendingOrganizeRefresh = null;
       },
     });
 
@@ -171,7 +227,10 @@ class AlasPdfViewerApp {
       getFileName: () => this.fileName,
       getWorkingPdfBytes: () => this._getWorkingPdfBytes(),
       triggerDownload: (b, n, m) => this._triggerDownload(b, n, m),
-      onLoadSearchablePdf: (b, n) => this.loadBytes(b, n),
+      onLoadSearchablePdf: (b, n) => this._confirmUnsavedChanges(() => {
+        this.sourceUrl = '';
+        return this.loadBytes(b, n);
+      }),
       onInsertMathLatex: (latex) => this.mathPadModal.open({ initialLatex: latex }),
       toast: (msg, kind) => this.toast(msg, kind),
     });
@@ -194,6 +253,11 @@ class AlasPdfViewerApp {
       onUpdateExisting: (pageId, annId, mathSpec) => {
         const page = this.store.getPage(pageId);
         const dims = page ? this.store.getEffectiveDimensions(page) : { widthPt: 595.28, heightPt: 841.89 };
+        let w = Math.max(0.04, (mathSpec.widthPt || 140) / (dims.widthPt || 595.28));
+        let h = Math.max(0.02, (mathSpec.heightPt || 44) / (dims.heightPt || 841.89));
+        const fit = Math.min(1, 0.86 / w, 0.65 / h);
+        w *= fit;
+        h *= fit;
         this.store.updateAnnotation(pageId, annId, {
           latex: mathSpec.latex,
           color: mathSpec.color,
@@ -201,8 +265,8 @@ class AlasPdfViewerApp {
           transparentBg: mathSpec.transparentBg,
           bgColor: mathSpec.bgColor,
           dataUrl: mathSpec.dataUrl,
-          w: Math.max(0.05, Math.min(0.86, (mathSpec.widthPt || 140) / (dims.widthPt || 595.28))),
-          h: Math.max(0.025, Math.min(0.65, (mathSpec.heightPt || 44) / (dims.heightPt || 841.89))),
+          w,
+          h,
         });
         this.overlay.renderPage(pageId);
         this.toast(getStrings(this.lang).mathPad.updatedToast, 'ok');
@@ -216,16 +280,21 @@ class AlasPdfViewerApp {
       document.getElementById('btn-undo').disabled = !this.store.canUndo();
       document.getElementById('btn-redo').disabled = !this.store.canRedo();
       if (reason === 'undo' || reason === 'redo') {
+        this._editingBookmarkId = null;
+        this._commitBookmarkRenameFn = null;
         this.overlay.clearSelection();
         if (meta?.scope === 'annotation' && meta.pageId) {
           this.overlay.renderPage(meta.pageId);
         } else if (meta?.scope === 'metadata') {
           this._populateProperties();
+        } else if (meta?.scope === 'bookmarks') {
+          this._renderBookmarks();
         } else {
-          this.overlay.clearSlots();
-          this.renderer.rebuildSlots();
-          this._renderThumbnails();
+          this._syncAfterPageStructureChange();
         }
+      } else if (reason === 'bookmarks' || meta?.scope === 'bookmarks') {
+        this._renderBookmarks();
+        return;
       }
       this._markCommentsDirty();
     });
@@ -294,6 +363,12 @@ class AlasPdfViewerApp {
     this._bindShortcuts();
     this._bindDragDropAndPaste();
 
+    window.addEventListener('beforeunload', (e) => {
+      if (!this._hasUnsavedChanges()) return;
+      e.preventDefault();
+      e.returnValue = '';
+    });
+
     if (chrome.storage?.onChanged) {
       chrome.storage.onChanged.addListener((changes, area) => {
         if (area !== 'local') return;
@@ -322,8 +397,7 @@ class AlasPdfViewerApp {
     const fileUrl = params.get('file');
     if (fileUrl) {
       this.sourceUrl = fileUrl;
-      this.fileName = decodeURIComponent(fileUrl.split('/').pop()?.split('?')[0]?.split('#')[0] || 'document.pdf');
-      if (!this.fileName.toLowerCase().endsWith('.pdf')) this.fileName += '.pdf';
+      this.fileName = extractFilenameFromUrl(fileUrl);
       await this._loadFromUrl(fileUrl);
     }
   }
@@ -519,7 +593,21 @@ class AlasPdfViewerApp {
     setTxt('btn-pro-ocr-region', tr.ocr.regionSnipBtn);
     setTxt('btn-pro-math-pad', tr.tools.math);
     setTxt('btn-pro-ocr-models', tr.ocr.manageModelsBtn);
+    setTxt('lbl-insert-page', tr.pages.insertPageMenu);
+    setTxt('lbl-add-bookmark-menu', tr.bookmarks.addCurrentMenu);
+    setTxt('lbl-delete-current-page', tr.pages.deleteCurrentMenu);
+    setTxt('lbl-trusted-folders', tr.saveFlow.trustedFoldersBtn);
+    setTxt('btn-welcome-new-notebook', tr.pages.newNotebookBtn);
     setTxt('btn-welcome-ocr', tr.tools.ocr);
+    setTxt('unsaved-title', tr.unsavedModal.title);
+    setTxt('unsaved-body', tr.unsavedModal.body);
+    setTxt('unsaved-cancel', tr.cancel);
+    setTxt('unsaved-discard', tr.unsavedModal.discard);
+    setTxt('unsaved-save', tr.unsavedModal.saveAndContinue);
+    setTxt('tf-title', tr.saveFlow.trustedFoldersTitle);
+    setTxt('tf-desc', tr.saveFlow.trustedFoldersDesc);
+    setTxt('tf-done', tr.done);
+    setTxt('tf-add', tr.saveFlow.addFolderBtn);
     document.getElementById('dirty-dot').title = tr.unsaved;
     document.getElementById('btn-err-pick').textContent = tr.openFile;
     document.getElementById('btn-err-bypass').textContent = tr.bypassChrome;
@@ -662,8 +750,13 @@ class AlasPdfViewerApp {
     });
 
     this.overlay.updateLabels();
+    this._syncSaveStatusIndicator();
     this._markCommentsDirty();
-    if (this.store.pages.length) this._populateProperties();
+    if (this.store.pages.length) {
+      this._populateProperties();
+      this._renderBookmarks();
+      if (this._isThumbsVisible()) this._renderThumbnails();
+    }
   }
 
   async _loadFromUrl(url) {
@@ -689,22 +782,19 @@ class AlasPdfViewerApp {
     }
   }
 
-  async loadBytes(bytes, name = this.fileName, password = undefined, { fileHandle = null } = {}) {
+  async loadBytes(bytes, name = this.fileName, password = undefined, { fileHandle = null, preserveSourceUrl = false, preserveOriginFingerprint = false, markDirty = false } = {}) {
     this._setLoading(true);
     document.getElementById('error-banner').classList.add('hidden');
     const incoming = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    this.rawByteLength = incoming.byteLength;
-    this.fileName = name;
-    this.fileHandle = fileHandle || null;
-    document.getElementById('file-name').textContent = name;
-    document.title = `${name} — AlasPDF`;
+    const prevState = {
+      rawByteLength: this.rawByteLength,
+      fileName: this.fileName,
+      fileHandle: this.fileHandle,
+      sourceUrl: this.sourceUrl,
+      originFp: this._originFingerprint,
+    };
 
     try {
-      this.overlay.clearSelection();
-      this.overlay.clearSlots();
-
-      // If this PDF was saved by AlasPDF in editable mode, strip the visual overlay stream
-      // so PDF.js renders the clean original pages and live annotations load back into AnnotationStore.
       const extracted = await extractEditableStateFromPdf(incoming);
       const baseBytes = extracted.cleanBytes;
 
@@ -717,9 +807,51 @@ class AlasPdfViewerApp {
         },
       });
 
+      this._editingBookmarkId = null;
+      this._commitBookmarkRenameFn = null;
+      this.overlay.clearSelection();
+      this.overlay.clearSlots();
+
+      this.rawByteLength = incoming.byteLength;
+      this.fileName = name;
+      this.fileHandle = fileHandle || null;
+      if (!preserveSourceUrl && this.sourceUrl) {
+        const curInfo = canonicalizeLocalFileUrl(this.sourceUrl);
+        if (curInfo && curInfo.fileName.toLowerCase() !== String(name).normalize('NFC').toLowerCase()) {
+          this.sourceUrl = '';
+        }
+      }
+      if (!preserveOriginFingerprint) {
+        this._originFingerprint = await computeBufferFingerprint(incoming).catch(() => null);
+      }
+      if (!this.fileHandle && this.sourceUrl) {
+        const urlInfo = canonicalizeLocalFileUrl(this.sourceUrl);
+        if (urlInfo) {
+          this.fileHandle = await recallFileHandle(urlInfo.key);
+        }
+      }
+      this._syncSaveStatusIndicator();
+      document.getElementById('file-name').textContent = name;
+      document.title = `${name} — AlasPDF`;
+
+      // Restore persisted paper tone (`template`) metadata onto pages so Dark Slate never flips in Night PDF mode
+      if (extracted.hasEditableState && Array.isArray(extracted.pages)) {
+        for (let i = 0; i < extracted.pages.length && i < this.store.pages.length; i++) {
+          const tpl = extracted.pages[i]?.template;
+          if (tpl && tpl.paperColor) {
+            this.store.pages[i].template = { ...tpl };
+            const slotEl = this.renderer.slots.get(this.store.pages[i].id)?.el;
+            if (slotEl) slotEl.dataset.paperTone = tpl.paperColor;
+          }
+        }
+      }
+
       let restoredCount = 0;
       if (extracted.hasEditableState) {
         restoredCount = this.store.restoreEditableAnnotations(extracted.pages);
+      }
+      if (markDirty) {
+        this.store.markDirty();
       }
 
       document.getElementById('welcome-screen').classList.add('hidden');
@@ -739,6 +871,13 @@ class AlasPdfViewerApp {
       this._renderBookmarks();
       this._markCommentsDirty();
     } catch (err) {
+      // Restore prior header/handle metadata cleanly on cancelled password or corrupt PDF
+      this.rawByteLength = prevState.rawByteLength;
+      this.fileName = prevState.fileName;
+      this.fileHandle = prevState.fileHandle;
+      this.sourceUrl = prevState.sourceUrl;
+      this._originFingerprint = prevState.originFp;
+      this._syncSaveStatusIndicator();
       this.toast(`${getStrings(this.lang).loadError}: ${err.message}`, 'err');
     } finally {
       this._setLoading(false);
@@ -765,116 +904,322 @@ class AlasPdfViewerApp {
     return `${base}-copy.pdf`;
   }
 
-  // Default Save (Ctrl+S): saves an editable PDF directly in place (so reopening preserves Eraser & Select support)
+  _hasUnsavedChanges() {
+    return this.store.pages.length > 0 && (this.store.isDirty || this.overlay.hasActiveEditorWithDraft());
+  }
+
+  _syncSaveStatusIndicator() {
+    const saveBtn = document.getElementById('btn-save');
+    if (!saveBtn) return;
+    const tr = getStrings(this.lang);
+    saveBtn.title = this.fileHandle ? tr.saveFlow.overwriteReadyTip : tr.saveFlow.pickPathTip;
+    saveBtn.classList.toggle('save-linked', Boolean(this.fileHandle));
+  }
+
+  _isAnyModalOpen() {
+    if (this.mathPadModal.modal || this.pageInsertModal.modal || this.organizeView.modal || this.customizeModal.modal || this.ocrModal.modal) {
+      return true;
+    }
+    for (const id of ['password-modal', 'stamp-modal', 'cmd-modal', 'unsaved-modal', 'trusted-folders-modal']) {
+      const el = document.getElementById(id);
+      if (el && !el.classList.contains('hidden')) return true;
+    }
+    return false;
+  }
+
+  _confirmUnsavedChanges(onProceed, { isPickerAction = false } = {}) {
+    if (!this._hasUnsavedChanges()) {
+      onProceed();
+      return;
+    }
+    const modal = document.getElementById('unsaved-modal');
+    if (!modal) {
+      onProceed();
+      return;
+    }
+    const closeBtn = document.getElementById('unsaved-close');
+    const cancelBtn = document.getElementById('unsaved-cancel');
+    const discardBtn = document.getElementById('unsaved-discard');
+    const saveBtn = document.getElementById('unsaved-save');
+    const tr = getStrings(this.lang);
+    const setBusy = (busy) => {
+      closeBtn.disabled = busy;
+      cancelBtn.disabled = busy;
+      discardBtn.disabled = busy;
+      saveBtn.disabled = busy;
+      saveBtn.textContent = busy ? tr.saving : tr.unsavedModal.saveAndContinue;
+    };
+    setBusy(false);
+    const close = () => modal.classList.add('hidden');
+    closeBtn.onclick = close;
+    cancelBtn.onclick = close;
+    discardBtn.onclick = () => {
+      close();
+      onProceed();
+    };
+    saveBtn.onclick = async () => {
+      setBusy(true);
+      try {
+        const saved = await this._saveEditableInPlace();
+        if (saved) {
+          close();
+          if (isPickerAction) {
+            // Avoid expired transient user activation blocking showOpenFilePicker after async save
+            this.toast(tr.saveFlow.savedClickOpenToast, 'ok', {
+              actionLabel: tr.saveFlow.openAgainBtn,
+              durationMs: 7000,
+              onAction: () => onProceed(),
+            });
+          } else {
+            onProceed();
+          }
+        }
+      } finally {
+        setBusy(false);
+      }
+    };
+    modal.classList.remove('hidden');
+  }
+
+  // Inverted Two-Phase Default Save (Ctrl+S):
+  // Phase 1 (inside hot user gesture, BEFORE `await savePdf`) acquires, authorizes, and verifies
+  // that the backing file still exists (and matches origin fingerprint!) — zero File Explorer popup on overwrite!
+  // Phase 2 serializes the editable PDF and atomically writes bytes using captured `saveRev`.
   async _saveEditableInPlace() {
-    if (!this.renderer.sourceBuffers.length) return;
+    if (!this.store.pages.length || this._isSaving) return false;
+    this._isSaving = true;
+    this.overlay.commitActiveEditor();
+    if (typeof this._commitBookmarkRenameFn === 'function') this._commitBookmarkRenameFn();
+
     const btn = document.getElementById('btn-save');
     const copyBtn = document.getElementById('btn-save-copy');
     const tr = getStrings(this.lang);
-    btn.textContent = tr.saving;
+    const urlInfo = canonicalizeLocalFileUrl(this.sourceUrl);
+    const saveRev = this.store._currentRev;
+
     btn.disabled = true;
     copyBtn.disabled = true;
     try {
+      let targetHandle = null;
+      let fileWasDeleted = false;
+      let startInHandle = null;
+      let pickedViaDialog = false;
+      let resolvedDirHandle = null;
+
+      if (!this.fileHandle && urlInfo) {
+        this.fileHandle = await recallFileHandle(urlInfo.key);
+      }
+
+      if (this.fileHandle) {
+        const permOk = await ensureReadWritePermission(this.fileHandle);
+        if (!permOk) {
+          this.toast(tr.saveFlow.permissionDenied, 'err');
+          return false;
+        }
+        const check = await verifyFileHandleExists(this.fileHandle);
+        if (check.exists) {
+          // Guard against silently clobbering external disk modifications
+          if (this._originFingerprint && check.file) {
+            const diskFp = await computeFileFingerprint(check.file).catch(() => null);
+            if (diskFp && !fingerprintsMatch(diskFp, this._originFingerprint)) {
+              const proceed = typeof window.confirm === 'function'
+                ? window.confirm(tr.saveFlow.externalChangeConfirm)
+                : false;
+              if (!proceed) return false;
+            }
+          }
+          targetHandle = this.fileHandle;
+        } else {
+          if (urlInfo) await forgetFileHandle(urlInfo.key);
+          this.fileHandle = null;
+          this._syncSaveStatusIndicator();
+          fileWasDeleted = true;
+          this.toast(tr.saveFlow.fileDeletedFallback, 'err');
+        }
+      }
+
+      if (!targetHandle && urlInfo && !fileWasDeleted) {
+        const dirMatch = await resolveFileInTrustedDirs(urlInfo, this._originFingerprint, null, { promptPermission: true });
+        if (dirMatch.status === 'matched') {
+          const permOk = await ensureReadWritePermission(dirMatch.handle);
+          if (permOk) {
+            targetHandle = dirMatch.handle;
+            resolvedDirHandle = dirMatch.dirHandle;
+          }
+        } else if (dirMatch.status === 'conflict') {
+          this.toast(tr.saveFlow.fingerprintConflict, 'err');
+        } else if (dirMatch.status === 'missing') {
+          fileWasDeleted = true;
+          startInHandle = dirMatch.parentDirHandle || dirMatch.dirHandle || null;
+          this.toast(tr.saveFlow.fileDeletedFallback, 'err');
+        }
+      }
+
+      let useDownloadFallback = false;
+      if (!targetHandle) {
+        if (typeof window.showSaveFilePicker === 'function') {
+          try {
+            targetHandle = await window.showSaveFilePicker({
+              id: 'alaspdf-save',
+              suggestedName: sanitizeSuggestedFilename(this.fileName),
+              startIn: startInHandle || 'documents',
+              types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
+            });
+            pickedViaDialog = true;
+          } catch (err) {
+            if (err && err.name === 'AbortError') return false;
+            throw err;
+          }
+        } else {
+          useDownloadFallback = true;
+        }
+      }
+
+      btn.textContent = tr.saving;
       const out = await savePdf({
         sourcePdfBuffers: this.renderer.sourceBuffers,
         store: this.store,
         editable: true,
       });
-
-      let savedToHandle = false;
-      if (!this.fileHandle && this.sourceUrl) {
-        this.fileHandle = await recallFileHandle(this.sourceUrl);
+      if (!out || out.byteLength < 100) {
+        throw new Error('Generated PDF buffer is empty or invalid');
       }
-      if (this.fileHandle) {
-        const ok = await ensureReadWritePermission(this.fileHandle);
-        if (ok) {
-          try {
-            await writeBytesToFileHandle(this.fileHandle, out);
-            savedToHandle = true;
-          } catch {
-            this.fileHandle = null;
-          }
-        } else {
+
+      if (useDownloadFallback) {
+        this._triggerDownload(out, sanitizeSuggestedFilename(this.fileName), 'application/pdf');
+        this.rawByteLength = out.byteLength;
+        this._originFingerprint = await computeBufferFingerprint(out).catch(() => null);
+        this.store.markSaved(saveRev);
+        this._populateProperties();
+        this.toast(tr.saveFlow.pickerUnavailable, 'ok');
+        return true;
+      }
+
+      try {
+        await writeBytesToFileHandle(targetHandle, out);
+      } catch (err) {
+        if (err && err.name === 'NotFoundError') {
+          if (urlInfo) await forgetFileHandle(urlInfo.key);
           this.fileHandle = null;
+          this._syncSaveStatusIndicator();
+          this.toast(tr.saveFlow.fileDeletedFallback, 'err');
+          return false;
         }
+        throw err;
       }
 
-      if (!savedToHandle) {
-        if (typeof window.showSaveFilePicker === 'function') {
-          try {
-            const handle = await window.showSaveFilePicker({
-              suggestedName: this.fileName,
-              types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
-            });
-            await writeBytesToFileHandle(handle, out);
-            this.fileHandle = handle;
-            if (handle.name) {
-              this.fileName = handle.name;
-              document.getElementById('file-name').textContent = this.fileName;
-              document.title = `${this.fileName} — AlasPDF`;
-            }
-            if (this.sourceUrl) {
-              await rememberFileHandle(this.sourceUrl, handle);
-            }
-            savedToHandle = true;
-          } catch (err) {
-            if (err && err.name === 'AbortError') return;
-            throw err;
-          }
-        } else {
-          this._triggerDownload(out, this.fileName, 'application/pdf');
-          savedToHandle = true;
-        }
+      this.fileHandle = targetHandle;
+      this.rawByteLength = out.byteLength;
+      this._originFingerprint = await computeBufferFingerprint(out).catch(() => null);
+
+      const savedName = targetHandle.name || this.fileName;
+      const matchesSourceName = Boolean(
+        urlInfo && (urlInfo.isWindowsDrive
+          ? savedName.normalize('NFC').toLowerCase() === urlInfo.fileName.toLowerCase()
+          : savedName.normalize('NFC') === urlInfo.fileName)
+      );
+      if (matchesSourceName && !pickedViaDialog) {
+        await rememberFileHandle(urlInfo.key, targetHandle);
+      } else if (matchesSourceName && pickedViaDialog && !fileWasDeleted) {
+        await rememberFileHandle(urlInfo.key, targetHandle);
+      } else if (!matchesSourceName) {
+        this.fileName = savedName;
+        this.sourceUrl = '';
+        document.getElementById('file-name').textContent = this.fileName;
+        document.title = `${this.fileName} — AlasPDF`;
       }
 
-      if (savedToHandle) {
-        this.store.markSaved();
+      this.store.markSaved(saveRev);
+      this._syncSaveStatusIndicator();
+      this._populateProperties();
+
+      if (pickedViaDialog && urlInfo && matchesSourceName && !resolvedDirHandle && typeof window.showDirectoryPicker === 'function') {
+        this.toast(tr.saveFlow.linkFolderHint, 'ok', {
+          actionLabel: tr.saveFlow.linkFolderBtn,
+          durationMs: 7000,
+          onAction: async () => {
+            try {
+              const dir = await window.showDirectoryPicker({
+                id: 'alaspdf-workspace',
+                mode: 'readwrite',
+                startIn: targetHandle,
+              });
+              await addTrustedDir(dir, urlInfo.segments.slice(0, -1));
+              this.toast(tr.saveFlow.folderAddedToast, 'ok');
+            } catch (err) {
+              if (err && err.name !== 'AbortError') {
+                this.toast(tr.saveFlow.folderDeniedErr, 'err');
+              }
+            }
+          },
+        });
+      } else if (!pickedViaDialog) {
+        this.toast(tr.saveFlow.savedDirectToast, 'ok');
+      } else if (!matchesSourceName) {
+        this.toast(tr.saveFlow.renameSavedToast(savedName), 'ok');
+      } else {
         this.toast(tr.savedEditableToast, 'ok');
       }
+      return true;
     } catch (err) {
-      this.toast(err.message, 'err');
+      this.toast(err?.message || 'Save failed', 'err');
+      return false;
     } finally {
+      this._isSaving = false;
       btn.textContent = tr.save;
       btn.disabled = false;
       copyBtn.disabled = false;
+      this._syncSaveStatusIndicator();
     }
   }
 
-  // Secondary Save (Ctrl+Shift+S): always exports a brand-new flattened PDF copy without modifying the working handle
   async _saveAsNewCopy() {
-    if (!this.renderer.sourceBuffers.length) return;
+    if (!this.store.pages.length || this._isSaving) return false;
+    this._isSaving = true;
+    this.overlay.commitActiveEditor();
+    if (typeof this._commitBookmarkRenameFn === 'function') this._commitBookmarkRenameFn();
+
     const btn = document.getElementById('btn-save');
     const copyBtn = document.getElementById('btn-save-copy');
     const copyLbl = document.getElementById('lbl-save-copy');
     const tr = getStrings(this.lang);
-    if (copyLbl) copyLbl.textContent = tr.saving;
     btn.disabled = true;
     copyBtn.disabled = true;
     try {
+      const copyName = sanitizeSuggestedFilename(this._makeCopyFileName());
+      let targetHandle = null;
+      if (typeof window.showSaveFilePicker === 'function') {
+        try {
+          targetHandle = await window.showSaveFilePicker({
+            id: 'alaspdf-save-copy',
+            suggestedName: copyName,
+            types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
+          });
+        } catch (err) {
+          if (err && err.name === 'AbortError') return false;
+          throw err;
+        }
+      }
+
+      if (copyLbl) copyLbl.textContent = tr.saving;
       const out = await savePdf({
         sourcePdfBuffers: this.renderer.sourceBuffers,
         store: this.store,
         editable: false,
       });
-      const copyName = this._makeCopyFileName();
-      if (typeof window.showSaveFilePicker === 'function') {
-        try {
-          const handle = await window.showSaveFilePicker({
-            suggestedName: copyName,
-            types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
-          });
-          await writeBytesToFileHandle(handle, out);
-        } catch (err) {
-          if (err && err.name === 'AbortError') return;
-          throw err;
-        }
+
+      if (targetHandle) {
+        await writeBytesToFileHandle(targetHandle, out);
       } else {
         this._triggerDownload(out, copyName, 'application/pdf');
       }
       this.toast(tr.savedCopyToast, 'ok');
+      return true;
     } catch (err) {
-      this.toast(err.message, 'err');
+      this.toast(err?.message || 'Save copy failed', 'err');
+      return false;
     } finally {
+      this._isSaving = false;
       if (copyLbl) copyLbl.textContent = tr.saveCopy;
       btn.disabled = false;
       copyBtn.disabled = false;
@@ -882,23 +1227,25 @@ class AlasPdfViewerApp {
   }
 
   async _pickLocalPdfFile() {
-    if (typeof window.showOpenFilePicker === 'function') {
-      try {
-        const [handle] = await window.showOpenFilePicker({
-          multiple: false,
-          types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
-        });
-        if (!handle) return;
-        const f = await handle.getFile();
-        const buf = new Uint8Array(await f.arrayBuffer());
-        this.sourceUrl = '';
-        await this.loadBytes(buf, f.name, undefined, { fileHandle: handle });
-        return;
-      } catch (err) {
-        if (err && err.name === 'AbortError') return;
+    this._confirmUnsavedChanges(async () => {
+      if (typeof window.showOpenFilePicker === 'function') {
+        try {
+          const [handle] = await window.showOpenFilePicker({
+            multiple: false,
+            types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
+          });
+          if (!handle) return;
+          const f = await handle.getFile();
+          const buf = new Uint8Array(await f.arrayBuffer());
+          this.sourceUrl = '';
+          await this.loadBytes(buf, f.name, undefined, { fileHandle: handle });
+          return;
+        } catch (err) {
+          if (err && err.name === 'AbortError') return;
+        }
       }
-    }
-    document.getElementById('file-open-input').click();
+      document.getElementById('file-open-input').click();
+    }, { isPickerAction: true });
   }
 
   _triggerDownload(bytes, filename, mime = 'application/pdf') {
@@ -1098,6 +1445,27 @@ class AlasPdfViewerApp {
     document.getElementById('file-pill')?.addEventListener('click', pickFile);
     document.getElementById('brand-open-trigger')?.addEventListener('click', pickFile);
     document.getElementById('btn-welcome-ocr')?.addEventListener('click', () => this.ocrModal.open({ initialTab: 'run' }));
+    document.getElementById('btn-welcome-new-notebook')?.addEventListener('click', () => {
+      this.pageInsertModal.open({ isNewNotebook: true });
+    });
+    document.getElementById('btn-insert-page')?.addEventListener('click', () => {
+      this._closeAllPopovers();
+      if (!this.store.pages.length) this.pageInsertModal.open({ isNewNotebook: true });
+      else this.pageInsertModal.open({ defaultPosition: 'after' });
+    });
+    document.getElementById('btn-delete-current-page')?.addEventListener('click', () => {
+      this._closeAllPopovers();
+      const cur = this.store.pages[this.renderer.currentPage - 1];
+      if (cur) this._deletePage(cur.id);
+    });
+    document.getElementById('btn-add-bookmark-menu')?.addEventListener('click', () => {
+      this._closeAllPopovers();
+      this._quickAddBookmarkForCurrentPage();
+    });
+    document.getElementById('btn-trusted-folders')?.addEventListener('click', () => {
+      this._closeAllPopovers();
+      this._openTrustedFoldersModal();
+    });
 
     // Edit bar toggle pill + Anchored Popovers + Right-click Customize Toolbar
     document.getElementById('btn-edit-toggle')?.addEventListener('click', async () => {
@@ -1209,11 +1577,13 @@ class AlasPdfViewerApp {
 
     fileInput.addEventListener('change', async () => {
       const f = fileInput.files?.[0];
+      fileInput.value = '';
       if (!f) return;
       const buf = new Uint8Array(await f.arrayBuffer());
-      this.sourceUrl = '';
-      await this.loadBytes(buf, f.name);
-      fileInput.value = '';
+      this._confirmUnsavedChanges(async () => {
+        this.sourceUrl = '';
+        await this.loadBytes(buf, f.name);
+      });
     });
 
     imageInput.addEventListener('change', async () => {
@@ -1243,6 +1613,7 @@ class AlasPdfViewerApp {
           document.getElementById(`lpane-${id}`).classList.toggle('hidden', id !== tab);
         });
         if (tab === 'thumbs' && this._thumbsDirty) this._renderThumbnails();
+        if (tab === 'bookmarks' && this._bookmarksDirty) this._renderBookmarks();
       });
     });
 
@@ -1334,19 +1705,21 @@ class AlasPdfViewerApp {
     document.getElementById('btn-print').addEventListener('click', () => window.print());
     document.getElementById('btn-cmd-palette').addEventListener('click', () => this._openCommandPalette());
 
-    const bypass = async () => {
-      if (this.sourceUrl) {
-        const resp = await chrome.runtime.sendMessage({ type: 'BYPASS_URL', url: this.sourceUrl }).catch(() => null);
-        if (!resp?.navigated) {
-          window.location.replace(this.sourceUrl);
+    const bypass = () => {
+      this._confirmUnsavedChanges(async () => {
+        if (this.sourceUrl) {
+          const resp = await chrome.runtime.sendMessage({ type: 'BYPASS_URL', url: this.sourceUrl }).catch(() => null);
+          if (!resp?.navigated) {
+            window.location.replace(this.sourceUrl);
+          }
+          return;
         }
-        return;
-      }
-      if (this.renderer.sourceBuffers.length) {
-        const blob = new Blob([this.renderer.sourceBuffers[0]], { type: 'application/pdf' });
-        const blobUrl = URL.createObjectURL(blob);
-        window.open(blobUrl, '_blank', 'noopener');
-      }
+        if (this.renderer.sourceBuffers.length) {
+          const blob = new Blob([this.renderer.sourceBuffers[0]], { type: 'application/pdf' });
+          const blobUrl = URL.createObjectURL(blob);
+          window.open(blobUrl, '_blank', 'noopener');
+        }
+      });
     };
     document.getElementById('btn-bypass').addEventListener('click', bypass);
     document.getElementById('btn-err-bypass').addEventListener('click', bypass);
@@ -1602,7 +1975,7 @@ class AlasPdfViewerApp {
         const pct = res.originalSize > 0
           ? Math.round((1 - res.newSize / res.originalSize) * 100)
           : 0;
-        await this.loadBytes(res.bytes, this.fileName);
+        await this.loadBytes(res.bytes, this.fileName, undefined, { fileHandle: this.fileHandle, preserveSourceUrl: true, preserveOriginFingerprint: true, markDirty: true });
         this.toast(`${fmtBytes(res.originalSize)} → ${fmtBytes(res.newSize)} (${pct >= 0 ? '-' : '+'}${Math.abs(pct)}%)`, 'ok');
       })
     );
@@ -1648,7 +2021,7 @@ class AlasPdfViewerApp {
         const text = document.getElementById('pro-wm-text').value.trim();
         if (!text) return;
         const out = await applyWatermarkPdf(bytes, { text });
-        await this.loadBytes(out, this.fileName);
+        await this.loadBytes(out, this.fileName, undefined, { fileHandle: this.fileHandle, preserveSourceUrl: true, preserveOriginFingerprint: true, markDirty: true });
         this.toast(getStrings(this.lang).toasts.watermarkDone, 'ok');
       })
     );
@@ -1661,7 +2034,7 @@ class AlasPdfViewerApp {
           footer: document.getElementById('pro-bates-footer').value.trim(),
           pageNumbers: document.getElementById('pro-bates-pagenums').checked,
         });
-        await this.loadBytes(out, this.fileName);
+        await this.loadBytes(out, this.fileName, undefined, { fileHandle: this.fileHandle, preserveSourceUrl: true, preserveOriginFingerprint: true, markDirty: true });
         this.toast(getStrings(this.lang).toasts.batesDone, 'ok');
       })
     );
@@ -1669,7 +2042,7 @@ class AlasPdfViewerApp {
     document.getElementById('btn-pro-sanitize').addEventListener('click', () =>
       runTool(async (bytes) => {
         const res = await sanitizePdfBytes(bytes);
-        await this.loadBytes(res.bytes, this.fileName);
+        await this.loadBytes(res.bytes, this.fileName, undefined, { fileHandle: this.fileHandle, preserveSourceUrl: true, preserveOriginFingerprint: true, markDirty: true });
         this.toast(getStrings(this.lang).toasts.sanitized, 'ok');
       })
     );
@@ -1730,6 +2103,16 @@ class AlasPdfViewerApp {
         e.preventDefault();
         if (e.shiftKey) this._saveAsNewCopy();
         else this._saveEditableInPlace();
+        return;
+      }
+      // Never leak viewer shortcuts, Undo, Delete, or Escape behind open modals!
+      if (this._isAnyModalOpen()) {
+        if (e.key === 'Escape') {
+          document.getElementById('cmd-modal').classList.add('hidden');
+          document.getElementById('stamp-modal').classList.add('hidden');
+          document.getElementById('unsaved-modal')?.classList.add('hidden');
+          document.getElementById('trusted-folders-modal')?.classList.add('hidden');
+        }
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
@@ -1842,6 +2225,9 @@ class AlasPdfViewerApp {
         this.overlay.clearSelection();
         document.getElementById('cmd-modal').classList.add('hidden');
         document.getElementById('stamp-modal').classList.add('hidden');
+        document.getElementById('unsaved-modal')?.classList.add('hidden');
+        document.getElementById('trusted-folders-modal')?.classList.add('hidden');
+        this.pageInsertModal.close();
         this.customizeModal.close();
         this.mathPadModal.close();
         this.ocrModal.close();
@@ -1867,9 +2253,11 @@ class AlasPdfViewerApp {
           f.arrayBuffer().then((ab) => new Uint8Array(ab)),
           handlePromise,
         ]);
-        this.sourceUrl = '';
         const fileHandle = droppedHandle && droppedHandle.kind === 'file' ? droppedHandle : null;
-        await this.loadBytes(buf, f.name, undefined, { fileHandle });
+        this._confirmUnsavedChanges(async () => {
+          this.sourceUrl = '';
+          await this.loadBytes(buf, f.name, undefined, { fileHandle });
+        });
       } else if (f.type.startsWith('image/')) {
         await this._pasteImageOntoCurrentPage(f);
       }
@@ -1956,6 +2344,10 @@ class AlasPdfViewerApp {
       { label: tr.openFile, kbd: 'Ctrl+O', run: () => this._pickLocalPdfFile() },
       { label: tr.save, kbd: 'Ctrl+S', run: () => this._saveEditableInPlace() },
       { label: tr.saveCopy, kbd: 'Ctrl+Shift+S', run: () => this._saveAsNewCopy() },
+      { label: tr.pages.insertPageMenu, kbd: '', run: () => this.pageInsertModal.open({ isNewNotebook: !this.store.pages.length }) },
+      { label: tr.pages.deleteCurrentMenu, kbd: '', run: () => { const p = this.store.pages[this.renderer.currentPage - 1]; if (p) this._deletePage(p.id); } },
+      { label: tr.bookmarks.addCurrentMenu, kbd: '', run: () => this._quickAddBookmarkForCurrentPage() },
+      { label: tr.saveFlow.trustedFoldersBtn, kbd: '', run: () => this._openTrustedFoldersModal() },
       { label: tr.tools.organize, kbd: '', run: () => this.organizeView.open() },
       { label: tr.ink.cmdSelectRegion, kbd: 'G', run: () => { this.overlay.setTool('select-region'); this._syncToolButtons('select-region'); } },
       { label: tr.tools.draw, kbd: 'D', run: () => { this.overlay.setTool('draw'); this._syncToolButtons('draw'); } },
@@ -2029,6 +2421,163 @@ class AlasPdfViewerApp {
     });
   }
 
+  async _handlePageInsert({ kind, paperColor, widthPt, heightPt, position, anchorPageId, count, isNewNotebook }) {
+    const tr = getStrings(this.lang);
+    const n = Math.max(1, Math.min(20, Number(count) || 1));
+
+    if (isNewNotebook || !this.store.pages.length) {
+      const tplSpec = await this.renderer.ensureTemplateSourceDoc({ kind, widthPt, heightPt, paperColor });
+      const firstBytes = this.renderer.sourceBuffers[tplSpec.sourceDocIndex];
+      this.sourceUrl = '';
+      await this.loadBytes(firstBytes, 'Notebook.pdf', undefined, { markDirty: true });
+      if (n > 1) {
+        const cachedSpec = await this.renderer.ensureTemplateSourceDoc({ kind, widthPt, heightPt, paperColor });
+        const extras = Array.from({ length: n - 1 }, () => ({ ...cachedSpec }));
+        this.store.insertPagesAt(1, extras);
+        this._syncAfterPageStructureChange({ focusPageId: this.store.pages[0]?.id });
+      }
+      this.toast(tr.pages.insertedToast(n), 'ok');
+      return;
+    }
+
+    const tplSpec = await this.renderer.ensureTemplateSourceDoc({ kind, widthPt, heightPt, paperColor });
+    let insertIdx = this.store.pages.length;
+    if (position === 'start') {
+      insertIdx = 0;
+    } else if (position === 'end') {
+      insertIdx = this.store.pages.length;
+    } else {
+      const anchorIdx = anchorPageId ? this.store.getPageIndex(anchorPageId) : (this.renderer.currentPage - 1);
+      const safeAnchor = anchorIdx >= 0 ? anchorIdx : Math.max(0, this.store.pages.length - 1);
+      insertIdx = position === 'before' ? safeAnchor : safeAnchor + 1;
+    }
+
+    const specs = Array.from({ length: n }, () => ({ ...tplSpec }));
+    const inserted = this.store.insertPagesAt(insertIdx, specs);
+    if (this._pendingOrganizeRefresh && this.organizeView.modal) {
+      const cb = this._pendingOrganizeRefresh;
+      this._pendingOrganizeRefresh = null;
+      cb();
+    } else {
+      this._pendingOrganizeRefresh = null;
+      this._syncAfterPageStructureChange({ focusPageId: inserted[0]?.id });
+    }
+    this.toast(tr.pages.insertedToast(n), 'ok');
+  }
+
+  _deletePage(pageId) {
+    const tr = getStrings(this.lang);
+    const idx = this.store.getPageIndex(pageId);
+    if (idx < 0) return;
+    if (this.store.pages.length <= 1) {
+      this.toast(tr.pages.cannotDeleteLastToast, 'err');
+      return;
+    }
+    this.store.deletePages([pageId]);
+    this._syncAfterPageStructureChange({ fallbackIndex: Math.min(this.store.pages.length - 1, Math.max(0, idx - 1)) });
+    this.toast(tr.pages.deletedToast(idx + 1), 'ok');
+  }
+
+  _syncAfterPageStructureChange({ focusPageId = null, fallbackIndex = null } = {}) {
+    this.overlay.clearSlots();
+    this.renderer.rebuildSlots();
+    const clampedIdx = Math.max(0, Math.min(this.store.pages.length - 1, fallbackIndex ?? (this.renderer.currentPage - 1)));
+    const focusIdx = focusPageId ? this.store.getPageIndex(focusPageId) : -1;
+    if (focusIdx >= 0) {
+      this.renderer.jumpToPage(focusIdx + 1);
+    } else if (this.store.pages.length) {
+      this.renderer.currentPage = clampedIdx + 1;
+      this._onPageChange(this.renderer.currentPage, this.store.pages.length);
+    }
+    this._updatePageInfo();
+    this._populateProperties();
+    this._renderThumbnails();
+    this._renderBookmarks();
+    this.finder.clearCache();
+  }
+
+  _quickAddBookmarkForCurrentPage() {
+    const tr = getStrings(this.lang);
+    const curPageNum = this.renderer.currentPage || 1;
+    const page = this.store.pages[curPageNum - 1];
+    if (!page) return;
+    const node = this.store.addBookmark({
+      title: tr.bookmarks.defaultTitle(curPageNum),
+      targetPageId: page.id,
+    });
+    if (node) {
+      const left = document.getElementById('left-sidebar');
+      left?.classList.remove('collapsed');
+      document.getElementById('btn-toggle-left')?.classList.add('active');
+      document.querySelector('[data-left-tab="bookmarks"]')?.click();
+      this._editingBookmarkId = node.id;
+      this._renderBookmarks();
+      this.toast(tr.bookmarks.addedToast(curPageNum), 'ok');
+    }
+  }
+
+  async _openTrustedFoldersModal() {
+    const modal = document.getElementById('trusted-folders-modal');
+    if (!modal) return;
+    const tr = getStrings(this.lang).saveFlow;
+    const listEl = document.getElementById('tf-list');
+
+    const renderList = async () => {
+      listEl.textContent = '';
+      const dirs = await listTrustedDirs();
+      if (!dirs.length) {
+        const empty = document.createElement('div');
+        empty.className = 'report-box';
+        empty.textContent = tr.emptyFolders;
+        listEl.appendChild(empty);
+        return;
+      }
+      for (const rec of dirs) {
+        const row = document.createElement('div');
+        row.className = 'tf-row';
+        const name = document.createElement('span');
+        name.className = 'tf-name';
+        name.textContent = `📁 ${rec.nameNfc || rec.handle?.name || 'Folder'}`;
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'btn-danger';
+        rm.textContent = tr.removeBtn;
+        rm.addEventListener('click', async () => {
+          await removeTrustedDir(rec.id);
+          this.toast(tr.folderRemovedToast, 'ok');
+          await renderList();
+        });
+        row.append(name, rm);
+        listEl.appendChild(row);
+      }
+    };
+
+    document.getElementById('tf-close').onclick = () => modal.classList.add('hidden');
+    document.getElementById('tf-done').onclick = () => modal.classList.add('hidden');
+    document.getElementById('tf-add').onclick = async () => {
+      if (typeof window.showDirectoryPicker !== 'function') {
+        this.toast(tr.folderDeniedErr, 'err');
+        return;
+      }
+      try {
+        const dir = await window.showDirectoryPicker({
+          id: 'alaspdf-workspace',
+          mode: 'readwrite',
+        });
+        await addTrustedDir(dir);
+        this.toast(tr.folderAddedToast, 'ok');
+        await renderList();
+      } catch (err) {
+        if (err && err.name !== 'AbortError') {
+          this.toast(tr.folderDeniedErr, 'err');
+        }
+      }
+    };
+    modal.onclick = (e) => { if (e.target === modal) modal.classList.add('hidden'); };
+    modal.classList.remove('hidden');
+    await renderList();
+  }
+
   _isThumbsVisible() {
     const left = document.getElementById('left-sidebar');
     const pane = document.getElementById('lpane-thumbs');
@@ -2046,7 +2595,21 @@ class AlasPdfViewerApp {
       return;
     }
     this._thumbsDirty = false;
+    const tr = getStrings(this.lang);
     container.textContent = '';
+
+    const topBar = document.createElement('div');
+    topBar.className = 'sidebar-action-bar';
+    const addPageBtn = document.createElement('button');
+    addPageBtn.type = 'button';
+    addPageBtn.className = 'btn-primary full sm-btn';
+    addPageBtn.textContent = `+ ${tr.pages.insertPageMenu}`;
+    addPageBtn.addEventListener('click', () => {
+      this.pageInsertModal.open({ defaultPosition: 'after', isNewNotebook: !this.store.pages.length });
+    });
+    topBar.appendChild(addPageBtn);
+    container.appendChild(topBar);
+
     const io = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
@@ -2062,6 +2625,7 @@ class AlasPdfViewerApp {
     );
     this._thumbObserver = io;
 
+    const onlyOne = this.store.pages.length <= 1;
     const frag = document.createDocumentFragment();
     this.store.pages.forEach((page, idx) => {
       const item = document.createElement('div');
@@ -2074,7 +2638,31 @@ class AlasPdfViewerApp {
       const lbl = document.createElement('div');
       lbl.className = 'thumb-label';
       lbl.textContent = String(idx + 1);
-      item.append(canvas, lbl);
+
+      const quickActs = document.createElement('div');
+      quickActs.className = 'thumb-quick-acts';
+      const insBtn = document.createElement('button');
+      insBtn.type = 'button';
+      insBtn.className = 'thumb-act-btn';
+      insBtn.title = tr.pages.insertAfterShort;
+      insBtn.textContent = '+';
+      insBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.pageInsertModal.open({ defaultPosition: 'after', anchorPageId: page.id });
+      });
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'thumb-act-btn danger';
+      delBtn.title = tr.pages.deletePageShort;
+      delBtn.textContent = '×';
+      delBtn.disabled = onlyOne;
+      delBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._deletePage(page.id);
+      });
+      quickActs.append(insBtn, delBtn);
+
+      item.append(quickActs, canvas, lbl);
       item.addEventListener('click', () => this.renderer.jumpToPage(idx + 1));
       frag.appendChild(item);
       io.observe(item);
@@ -2082,33 +2670,194 @@ class AlasPdfViewerApp {
     container.appendChild(frag);
   }
 
-  async _renderBookmarks() {
+  _isBookmarksVisible() {
+    const left = document.getElementById('left-sidebar');
+    const pane = document.getElementById('lpane-bookmarks');
+    return Boolean(left && pane && !left.classList.contains('collapsed') && !pane.classList.contains('hidden'));
+  }
+
+  _renderBookmarks() {
     const container = document.getElementById('lpane-bookmarks');
+    if (!container) return;
+    if (!this._isBookmarksVisible()) {
+      this._bookmarksDirty = true;
+      return;
+    }
+    this._bookmarksDirty = false;
+    this._commitBookmarkRenameFn = null;
+    const tr = getStrings(this.lang);
+    const bt = tr.bookmarks;
     container.textContent = '';
-    const outline = await this.renderer.getOutline();
-    if (!outline.length) {
+
+    const curPageNum = this.renderer.currentPage || 1;
+    const topBar = document.createElement('div');
+    topBar.className = 'sidebar-action-bar';
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'btn-primary full sm-btn';
+    addBtn.textContent = bt.addBtn(curPageNum);
+    addBtn.disabled = !this.store.pages.length;
+    addBtn.addEventListener('click', () => this._quickAddBookmarkForCurrentPage());
+    topBar.appendChild(addBtn);
+    container.appendChild(topBar);
+
+    const bookmarks = this.store.bookmarks || [];
+    if (!bookmarks.length) {
       const empty = document.createElement('div');
       empty.className = 'report-box';
-      empty.textContent = getStrings(this.lang).noBookmarks;
+      empty.textContent = tr.noBookmarks;
       container.appendChild(empty);
       return;
     }
 
-    const walk = (items, depth) => {
-      for (const it of items) {
+    const walk = (items, depth, parentId = null) => {
+      for (let idx = 0; idx < items.length; idx++) {
+        const it = items[idx];
         const row = document.createElement('div');
         row.className = 'bookmark-item';
-        row.style.paddingInlineStart = `${8 + depth * 14}px`;
-        row.textContent = it.title || getStrings(this.lang).untitledBookmark;
-        row.addEventListener('click', async () => {
-          const pNum = await this.renderer.resolveDestPageNumber(it.dest);
-          if (pNum) this.renderer.jumpToPage(pNum);
+        row.style.paddingInlineStart = `${6 + depth * 12}px`;
+
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = `bm-toggle${it.children.length ? '' : ' leaf'}`;
+        toggle.textContent = it.children.length ? (it.collapsed ? '▸' : '▾') : '·';
+        toggle.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.store.toggleBookmarkCollapsed(it.id);
         });
-        container.appendChild(row);
-        if (it.items?.length) walk(it.items, depth + 1);
+
+        const pageIdx = it.targetPageId ? this.store.getPageIndex(it.targetPageId) : -1;
+        const pageNum = pageIdx >= 0 ? pageIdx + 1 : null;
+
+        if (this._editingBookmarkId === it.id) {
+          const input = document.createElement('input');
+          input.type = 'text';
+          input.className = 'bm-rename-input';
+          input.dir = 'auto';
+          input.value = it.title;
+          let finished = false;
+          const finish = (save) => {
+            if (finished) return;
+            finished = true;
+            this._editingBookmarkId = null;
+            this._commitBookmarkRenameFn = null;
+            if (save) {
+              const nextTitle = input.value.trim();
+              if (nextTitle && nextTitle !== it.title) {
+                this.store.renameBookmark(it.id, nextTitle);
+                this.toast(bt.renamedToast, 'ok');
+                return; // store listener already calls _renderBookmarks()
+              }
+            }
+            this._renderBookmarks();
+          };
+          this._commitBookmarkRenameFn = () => finish(true);
+          input.addEventListener('keydown', (e) => {
+            if (e.isComposing) return;
+            if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
+            if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+            else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+          });
+          input.addEventListener('blur', () => finish(true));
+          row.append(toggle, input);
+          container.appendChild(row);
+          setTimeout(() => { input.focus(); input.select(); }, 0);
+        } else {
+          const titleSpan = document.createElement('span');
+          titleSpan.className = 'bm-title';
+          titleSpan.dir = 'auto';
+          titleSpan.textContent = it.title || tr.untitledBookmark;
+          titleSpan.addEventListener('dblclick', (e) => {
+            e.stopPropagation();
+            this._editingBookmarkId = it.id;
+            this._renderBookmarks();
+          });
+
+          const badge = document.createElement('span');
+          badge.className = 'bm-page-badge';
+          badge.textContent = pageNum ? bt.pageBadge(pageNum) : '';
+
+          const acts = document.createElement('div');
+          acts.className = 'bm-acts';
+          const upBtn = document.createElement('button');
+          upBtn.type = 'button';
+          upBtn.className = 'bm-act-btn';
+          upBtn.title = bt.moveUpTip;
+          upBtn.textContent = '↑';
+          upBtn.disabled = idx === 0;
+          upBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (idx > 0) this.store.moveBookmark(it.id, parentId, idx - 1);
+          });
+          const downBtn = document.createElement('button');
+          downBtn.type = 'button';
+          downBtn.className = 'bm-act-btn';
+          downBtn.title = bt.moveDownTip;
+          downBtn.textContent = '↓';
+          downBtn.disabled = idx === items.length - 1;
+          downBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (idx < items.length - 1) this.store.moveBookmark(it.id, parentId, idx + 1);
+          });
+          const addChildBtn = document.createElement('button');
+          addChildBtn.type = 'button';
+          addChildBtn.className = 'bm-act-btn';
+          addChildBtn.title = bt.addChildTip;
+          addChildBtn.textContent = '+';
+          addChildBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const cur = this.store.pages[this.renderer.currentPage - 1];
+            const tgt = cur?.id || it.targetPageId;
+            if (!tgt) return;
+            const child = this.store.addBookmark({
+              title: bt.childDefaultTitle,
+              targetPageId: tgt,
+              parentId: it.id,
+            });
+            if (child) {
+              this._editingBookmarkId = child.id;
+              this._renderBookmarks();
+            }
+          });
+          const renBtn = document.createElement('button');
+          renBtn.type = 'button';
+          renBtn.className = 'bm-act-btn';
+          renBtn.title = bt.renameTip;
+          renBtn.textContent = '✎';
+          renBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this._editingBookmarkId = it.id;
+            this._renderBookmarks();
+          });
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'bm-act-btn danger';
+          delBtn.title = bt.deleteTip;
+          delBtn.textContent = '×';
+          delBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.store.deleteBookmark(it.id);
+            this.toast(bt.deletedToast, 'ok');
+          });
+          acts.append(upBtn, downBtn, addChildBtn, renBtn, delBtn);
+
+          row.append(toggle, titleSpan, badge, acts);
+          row.addEventListener('click', () => {
+            if (pageNum) {
+              this.renderer.jumpToPage(pageNum, it.destYNorm);
+            } else if (it.url) {
+              window.open(it.url, '_blank', 'noopener,noreferrer');
+            }
+          });
+          container.appendChild(row);
+        }
+
+        if (it.children.length && !it.collapsed) {
+          walk(it.children, depth + 1, it.id);
+        }
       }
     };
-    walk(outline, 0);
+    walk(bookmarks, 0, null);
   }
 
   _isCommentsVisible() {
@@ -2328,13 +3077,37 @@ class AlasPdfViewerApp {
     bar.classList.toggle('hidden', !on);
   }
 
-  toast(message, kind = 'ok') {
+  toast(message, kind = 'ok', { actionLabel = null, onAction = null, durationMs = 3600 } = {}) {
     const stack = document.getElementById('toast-stack');
+    if (!stack) return;
+    // Cap visible toasts at 3 and avoid duplicate spam
+    while (stack.children.length >= 3) stack.firstElementChild.remove();
     const el = document.createElement('div');
     el.className = `toast ${kind}`;
-    el.textContent = message;
+    const span = document.createElement('span');
+    span.dir = 'auto';
+    span.textContent = message;
+    el.appendChild(span);
+    if (actionLabel && typeof onAction === 'function') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'toast-action-btn';
+      btn.textContent = actionLabel;
+      btn.addEventListener('click', async () => {
+        el.remove();
+        await onAction();
+      });
+      el.appendChild(btn);
+    }
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'toast-close-btn';
+    dismiss.textContent = '×';
+    dismiss.setAttribute('aria-label', 'Dismiss');
+    dismiss.addEventListener('click', () => el.remove());
+    el.appendChild(dismiss);
     stack.appendChild(el);
-    setTimeout(() => el.remove(), 3600);
+    setTimeout(() => el.remove(), durationMs);
   }
 }
 

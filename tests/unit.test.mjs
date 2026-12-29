@@ -7,10 +7,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
-import { PDFDocument, PDFName } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFArray, PDFDict, PDFHexString, PDFBool } from 'pdf-lib';
 
 import { AnnotationStore } from '../src/viewer/annotationStore.js';
 import { savePdf, extractEditableStateFromPdf, isWinAnsiSafe, mapPointToPdf } from '../src/viewer/pdfSaver.js';
+import {
+  PAPER_TEMPLATES,
+  buildTemplatePdfBytes,
+  drawTemplateToPdfPage,
+} from '../src/viewer/paperTemplates.js';
+import {
+  canonicalizeLocalFileUrl,
+  sanitizeSuggestedFilename,
+  computeBufferFingerprint,
+  fingerprintsMatch,
+  verifyFileHandleExists,
+  resolveFileInTrustedDirs,
+} from '../src/viewer/fileHandleStore.js';
 import { STRINGS, t as getStrings } from '../src/i18n/strings.js';
 import { compareVersions } from '../src/versionUtils.js';
 import {
@@ -83,7 +96,7 @@ import { parsePaddleDict, parsePaddleRecHeightFromYaml, decodeCtcGreedy } from '
 import { parseFormulaNetTokenizer, decodeFormulaNetTokens } from '../src/viewer/ocr/engines/texoEngine.js';
 import { isLocalhostEndpoint } from '../src/viewer/ocr/engines/localBridgeEngine.js';
 import { buildSearchablePdf, extractOcrStateFromPdf, encodePdfUtf16BeHex } from '../src/viewer/ocr/searchablePdfBuilder.js';
-import { latexToSvgString, latexToOmml } from '../src/viewer/mathRenderer.js';
+import { latexToSvgString, renderLatexToPng, latexToOmml } from '../src/viewer/mathRenderer.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TINY_PNG_DATA_URL =
@@ -1278,7 +1291,7 @@ test('Local OCR 3-Way Export (Markdown LaTeX, Word Native OMML, Searchable PDF) 
   // 4) Handwritten Math-to-LaTeX renderer (pure vector SVG, transparent background, custom ink color)
   const svgOut = latexToSvgString('\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}', { color: '#1473e6' });
   assert.match(svgOut.svg, /^<svg\b/);
-  assert.match(svgOut.svg, /background:transparent/);
+  assert.match(svgOut.svg, /background:\s*transparent/);
   assert.match(svgOut.svg, /#1473e6/);
   assert.doesNotMatch(svgOut.svg, /foreignObject/i);
   assert.match(latexToOmml('E = mc^2'), /<m:oMath/);
@@ -1318,8 +1331,8 @@ test('v0.2.1 Fixes: WASM CSP 3-Tier Runtime, Math Pad Zero-Latency Ink & Multi-T
   const manifest = JSON.parse(fs.readFileSync(path.join(distDir, 'manifest.json'), 'utf8'));
 
   // 1) Manifest declares extension_pages ('wasm-unsafe-eval', worker-src 'self') AND sandbox page (ocr-sandbox.html)
-  assert.equal(manifest.version, '0.2.1.0');
-  assert.equal(manifest.version_name, '0.2.1-alpha');
+  assert.equal(manifest.version, '0.3.0.0');
+  assert.equal(manifest.version_name, '0.3.0-alpha');
   assert.match(manifest.content_security_policy.extension_pages, /script-src[^;]*'wasm-unsafe-eval'/);
   assert.match(manifest.content_security_policy.extension_pages, /worker-src 'self'/);
   assert.doesNotMatch(manifest.content_security_policy.extension_pages, /worker-src[^;]*wasm-unsafe-eval/);
@@ -1467,4 +1480,496 @@ PostProcess:
   assert.equal(detectHardwareProfile({ deviceMemory: 8, hardwareConcurrency: 12, hasWebGpu: true }).hardwareTier, 'high');
   assert.equal(detectHardwareProfile({ deviceMemory: 8, hardwareConcurrency: 12, tierOverride: 'workstation' }).hardwareTier, 'workstation');
   assert.equal(detectHardwareProfile({ deviceMemory: 8, hardwareConcurrency: 12, tierOverride: 'ultra-low' }).recommendedPack, 'ppocr-fa-lite');
+});
+
+test('v0.3.0 Bug #1: Xournal++ single-stream PDF background, Form XObject & Resources survive 3 editable save/reopen cycles', async () => {
+  // Build a genuine Xournal++-style PDF whose page /Contents is a SINGLE indirect PDFRef -> PDFRawStream (NOT a PDFArray!)
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([595.28, 841.89]);
+  // Add a Form XObject `/fm0` mimicking Xournal++ ruled notebook layer
+  const fmStream = doc.context.flateStream(
+    Buffer.from('q 0.6 0.75 0.95 RG 0.5 w 0 700 m 595 700 l S 0.95 0.45 0.65 RG 70 0 m 70 842 l S Q', 'latin1'),
+    { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 595.28, 841.89], Resources: {} }
+  );
+  const fmRef = doc.context.register(fmStream);
+  page.node.Resources().set(PDFName.of('XObject'), doc.context.obj({ fm0: fmRef }));
+  const singleBgStream = doc.context.flateStream(Buffer.from('q /fm0 Do Q', 'latin1'));
+  const singleBgRef = doc.context.register(singleBgStream);
+  // Explicitly set /Contents to a single indirect PDFRef (exactly like Xournal++ / Cairo / Poppler!)
+  page.node.set(PDFName.of('Contents'), singleBgRef);
+  const xournalBytes = await doc.save();
+
+  // Verify fixture really uses a single indirect PDFRef (not PDFArray)
+  const fixtureLoaded = await PDFDocument.load(xournalBytes, { updateMetadata: false });
+  assert.equal(fixtureLoaded.getPages()[0].node.get(PDFName.of('Contents')) instanceof PDFArray, false);
+
+  let currentCleanBytes = xournalBytes;
+  const countXObjects = (pdfDoc) => {
+    const res = pdfDoc.getPages()[0].node.Resources();
+    const xobj = res?.lookupMaybe(PDFName.of('XObject'), PDFDict);
+    return xobj ? xobj.keys().length : 0;
+  };
+  let baselineStreamCount = null;
+
+  for (let cycle = 1; cycle <= 3; cycle++) {
+    const store = new AnnotationStore();
+    store.loadDocument([{ sourceDocIndex: 0, sourcePageIndex: 0, widthPt: 595.28, heightPt: 841.89 }]);
+    const pid = store.pages[0].id;
+    // Draw a vector stroke AND a PNG math formula (creates an Image XObject resource on overlay)
+    store.addAnnotation(pid, {
+      id: `ink-c${cycle}`,
+      type: 'draw',
+      color: '#1473e6',
+      strokeWidth: 2,
+      points: [{ x: 0.2, y: 0.2 }, { x: 0.6, y: 0.25 }],
+    });
+    store.addAnnotation(pid, {
+      id: `math-c${cycle}`,
+      type: 'math',
+      x: 0.2,
+      y: 0.4,
+      w: 0.25,
+      h: 0.08,
+      latex: 'f(x)=x',
+      dataUrl: TINY_PNG_DATA_URL,
+    });
+
+    const saved = await savePdf({ sourcePdfBuffers: [currentCleanBytes], store, editable: true });
+    const reopened = await extractEditableStateFromPdf(saved);
+    assert.equal(reopened.hasEditableState, true, `Cycle ${cycle}: editable state must be found`);
+    assert.equal(reopened.pages[0].annotations.length, 2, `Cycle ${cycle}: annotations restored`);
+
+    const cleanDoc = await PDFDocument.load(reopened.cleanBytes, { updateMetadata: false });
+    const cleanStream = extractDecompressedPageStreams(cleanDoc, 0);
+    assert.match(cleanStream, /\/fm0 Do/, `Cycle ${cycle}: Xournal++ background /fm0 Do MUST survive reopen!`);
+    assert.equal(countXObjects(cleanDoc), 1, `Cycle ${cycle}: overlay PNG XObjects must be purged from clean Resources (only /fm0 remains)`);
+    assert.equal(cleanDoc.getPages()[0].node.Resources().lookup(PDFName.of('XObject')).has(PDFName.of('fm0')), true);
+
+    const cNode = cleanDoc.getPages()[0].node.Contents();
+    const sCount = cNode instanceof PDFArray ? cNode.size() : (cNode ? 1 : 0);
+    if (baselineStreamCount === null) baselineStreamCount = sCount;
+    assert.equal(sCount, baselineStreamCount, `Cycle ${cycle}: clean base stream count must not grow`);
+
+    // Verify no stale /AlasPDFOverlay flag remains on the base stream
+    const baseRaw = cNode instanceof PDFArray ? cleanDoc.context.lookup(cNode.get(0)) : cNode;
+    assert.notEqual(baseRaw?.dict?.lookup(PDFName.of('AlasPDFOverlay')), PDFBool.True);
+
+    currentCleanBytes = reopened.cleanBytes;
+  }
+
+  // Merged editable AlasPDF page must strip stale /AlasPDFOverlay flag so merged ink is NOT deleted on reopen
+  const mStore1 = new AnnotationStore();
+  mStore1.loadDocument([{ sourceDocIndex: 0, sourcePageIndex: 0, widthPt: 595.28, heightPt: 841.89 }]);
+  mStore1.addAnnotation(mStore1.pages[0].id, {
+    type: 'draw',
+    color: '#e11d48',
+    strokeWidth: 4,
+    points: [{ x: 0.1, y: 0.8 }, { x: 0.9, y: 0.8 }],
+  });
+  const mergedEditableSrc = await savePdf({ sourcePdfBuffers: [xournalBytes], store: mStore1, editable: true });
+
+  const mStore2 = new AnnotationStore();
+  mStore2.loadDocument([
+    { sourceDocIndex: 0, sourcePageIndex: 0, widthPt: 595.28, heightPt: 841.89 },
+    { sourceDocIndex: 1, sourcePageIndex: 0, widthPt: 595.28, heightPt: 841.89 },
+  ]);
+  const combinedSaved = await savePdf({ sourcePdfBuffers: [xournalBytes, mergedEditableSrc], store: mStore2, editable: true });
+  const combinedReopened = await extractEditableStateFromPdf(combinedSaved);
+  const combinedClean = await PDFDocument.load(combinedReopened.cleanBytes, { updateMetadata: false });
+  const page2Stream = extractDecompressedPageStreams(combinedClean, 1);
+  assert.match(page2Stream, /\/fm0 Do/, 'Merged editable page must retain background');
+  assert.match(page2Stream, /\b4 w\b/, 'Merged editable page must retain baked strokes instead of wiping them as overlays');
+});
+
+test('v0.3.0 Bug #2: MathJax strict XML serializer eliminates duplicate style attr, escapes merror <title>, preserves tables & tags', () => {
+  function assertStrictSvgXml(svg, label) {
+    assert.match(svg, /^<svg\b/, `${label}: must start with <svg`);
+    assert.match(svg, /<\/svg>$/, `${label}: must end with </svg>`);
+    assert.match(svg, /\bxmlns="http:\/\/www\.w3\.org\/2000\/svg"/, `${label}: must declare xmlns`);
+    assert.match(svg, /<style>[\s\S]*merror[\s\S]*mtable[\s\S]*<\/style>/, `${label}: must include standalone MathJax <style>`);
+    // Ensure zero duplicate attributes on ANY opening tag (the exact bug that broke f(x)=x!)
+    const tagRe = /<([a-zA-Z][\w:-]*)((?:\s+[^<>]*?)?)\s*\/?>/g;
+    let m;
+    while ((m = tagRe.exec(svg)) !== null) {
+      const attrsStr = m[2] || '';
+      const seen = new Set();
+      const attrRe = /([a-zA-Z_:][\w:.-]*)\s*=\s*"([^"]*)"/g;
+      let am;
+      while ((am = attrRe.exec(attrsStr)) !== null) {
+        const name = am[1];
+        assert.equal(seen.has(name), false, `${label}: duplicate attribute "${name}" on <${m[1]}>`);
+        seen.add(name);
+        // No raw unescaped `<` or naked `&` inside XML attribute values
+        assert.doesNotMatch(am[2], /</, `${label}: raw '<' in attr ${name}`);
+        assert.doesNotMatch(am[2], /&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/, `${label}: raw '&' in attr ${name}`);
+      }
+    }
+    // Check text nodes outside <style> for raw `<` or naked `&`
+    const noStyle = svg.replace(/<style>[\s\S]*?<\/style>/g, '');
+    const textChunks = noStyle.split(/<[^>]+>/g).filter(Boolean);
+    for (const chunk of textChunks) {
+      assert.doesNotMatch(chunk, /[<>]/, `${label}: unescaped angle bracket in text node: ${chunk}`);
+      assert.doesNotMatch(chunk, /&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/, `${label}: unescaped '&' in text node: ${chunk}`);
+    }
+  }
+
+  // Exact formula from user screenshot!
+  const fx = latexToSvgString('f(x)=x', { color: '#111827' });
+  assertStrictSvgXml(fx.svg, 'f(x)=x');
+  assert.equal((fx.svg.match(/<svg[^>]*>/)[0].match(/\bstyle="/g) || []).length, 1, 'Root <svg> must have exactly ONE style attribute');
+  assert.match(fx.svg, /color:\s*#111827/);
+  assert.match(fx.svg, /background:\s*transparent/);
+  assert.equal(fx.hasError, false);
+
+  const frac = latexToSvgString('\\frac{a}{b}', { color: '#1473e6' });
+  assertStrictSvgXml(frac.svg, '\\frac{a}{b}');
+
+  const tbl = latexToSvgString('\\begin{array}{|c|c|} a & b \\\\ \\hline c & d \\end{array}', { color: '#111827' });
+  assertStrictSvgXml(tbl.svg, 'mtable');
+
+  const errRes = latexToSvgString('a < b & \\badcmd', { color: '#111827' });
+  assertStrictSvgXml(errRes.svg, 'merror with < and &');
+  assert.equal(errRes.hasError, true);
+
+  const litColor = latexToSvgString('\\text{currentColor}', { color: '#e11d48' });
+  assertStrictSvgXml(litColor.svg, 'literal currentColor text');
+  assert.match(litColor.svg, /data-mml-node="mtext"/, 'Literal text renders cleanly as vector mtext glyphs');
+  assert.equal((litColor.svg.match(/<path\b/g) || []).length, 'currentColor'.length, 'All 12 glyphs of currentColor must render');
+  const titleColor = latexToSvgString('currentColor \\badcmd', { color: '#e11d48' });
+  assertStrictSvgXml(titleColor.svg, 'merror with currentColor in title');
+  assert.match(titleColor.svg, /#e11d48/, 'Error SVG attributes must still use chosen ink color');
+  assert.doesNotMatch(titleColor.svg, /<title>[^<]*#e11d48/, 'Text content inside <title> must not be mutated into hex color');
+
+  const tagged = latexToSvgString('x = 1 \\tag{1}', { color: '#111827' });
+  assertStrictSvgXml(tagged.svg, 'equation with \\tag{1}');
+  assert.doesNotMatch(tagged.svg.match(/<svg[^>]*>/)[0], /\bwidth="100%"/, 'Tagged equation must replace width="100%" with numeric ex width');
+});
+
+test('v0.3.0 Feature #3: 9 pure-vector paper templates, insert anywhere, delete guard & editable save survival', async () => {
+  const expectedKinds = ['blank', 'ruled', 'ruled-rtl', 'narrow-ruled', 'grid', 'dotted', 'isometric', 'cornell', 'music'];
+  assert.deepEqual(PAPER_TEMPLATES.map((t) => t.id), expectedKinds);
+
+  for (const kind of expectedKinds) {
+    const bytes = await buildTemplatePdfBytes({ kind, widthPt: 595.28, heightPt: 841.89, paperColor: 'white' });
+    const loaded = await PDFDocument.load(bytes, { updateMetadata: false });
+    assert.equal(loaded.getPageCount(), 1);
+    const res = loaded.getPages()[0].node.Resources();
+    const fonts = res?.lookupMaybe(PDFName.of('Font'), PDFDict);
+    assert.equal(!fonts || fonts.keys().length === 0, true, `Template ${kind} must embed zero fonts`);
+    const stream = extractDecompressedPageStreams(loaded, 0);
+    assert.match(stream, /\bq\b[\s\S]*\bQ\b/, `Template ${kind} must wrap ops in q...Q`);
+    if (kind === 'dotted') {
+      assert.ok(bytes.byteLength < 6144, `Dotted A4 template must stay compact via Form XObject row instancing, got ${bytes.byteLength} bytes`);
+    }
+  }
+
+  // Dark slate tone variant compiles cleanly
+  const darkBytes = await buildTemplatePdfBytes({ kind: 'ruled-rtl', widthPt: 595.28, heightPt: 841.89, paperColor: 'dark' });
+  assert.ok(darkBytes.byteLength > 200);
+
+  // insertPagesAt (start, before, after, end) + delete guard + undo
+  const store = new AnnotationStore();
+  store.loadDocument([{ sourceDocIndex: 0, sourcePageIndex: 0, widthPt: 595.28, heightPt: 841.89 }]);
+  const origId = store.pages[0].id;
+  store.insertPagesAt(0, [{ isBlank: true, sourceDocIndex: -1, sourcePageIndex: -1, widthPt: 595.28, heightPt: 841.89, template: { kind: 'ruled-rtl', paperColor: 'cream' } }]);
+  assert.equal(store.pages.length, 2);
+  assert.equal(store.pages[0].template.kind, 'ruled-rtl');
+  assert.equal(store.pages[1].id, origId);
+
+  store.insertPagesAt(99, [{ isBlank: true, sourceDocIndex: -1, sourcePageIndex: -1, widthPt: 595.28, heightPt: 841.89, template: { kind: 'cornell', paperColor: 'white' } }]);
+  assert.equal(store.pages.length, 3);
+  assert.equal(store.pages[2].template.kind, 'cornell');
+
+  // Guard: cannot delete ALL pages
+  assert.equal(store.deletePages(store.pages.map((p) => p.id)), false);
+  assert.equal(store.pages.length, 3);
+
+  // Template page with annotation survives Editable Save + Reopen with template background intact!
+  const tplPageId = store.pages[0].id;
+  store.addAnnotation(tplPageId, { type: 'draw', color: '#1473e6', strokeWidth: 2, points: [{ x: 0.2, y: 0.2 }, { x: 0.5, y: 0.3 }] });
+  const srcBytes = await makeSamplePdfBytes(1);
+  const saved = await savePdf({ sourcePdfBuffers: [srcBytes], store, editable: true });
+  const reopened = await extractEditableStateFromPdf(saved);
+  assert.equal(reopened.hasEditableState, true);
+  assert.equal(reopened.pages[0].annotations.length, 1);
+  const cleanDoc = await PDFDocument.load(reopened.cleanBytes, { updateMetadata: false });
+  const tplStream = extractDecompressedPageStreams(cleanDoc, 0);
+  assert.ok(tplStream.length > 40, 'Template background lines must remain in clean base stream after editable reopen');
+});
+
+test('v0.3.0 Feature #4: Bookmark Manager CRUD, child promotion on deletePages, Undo & ISO 32000-1 UTF-16BE /Outlines round-trip', async () => {
+  const srcBytes = await makeSamplePdfBytes(4);
+  const store = new AnnotationStore();
+  store.loadDocument([0, 1, 2, 3].map((i) => ({ sourceDocIndex: 0, sourcePageIndex: i, widthPt: 595.28, heightPt: 841.89 })));
+  const [p0, p1, p2, p3] = store.pages.map((p) => p.id);
+
+  const ch1 = store.addBookmark({ title: 'فصل اول — انتگرال', targetPageId: p0 });
+  const sec11 = store.addBookmark({ title: 'بخش ۱.۱', targetPageId: p1, parentId: ch1.id });
+  const ch2 = store.addBookmark({ title: 'Chapter 2', targetPageId: p2 });
+  assert.equal(store.bookmarks.length, 2);
+  assert.equal(store.bookmarks[0].children.length, 1);
+
+  // Rename + Undo + Redo
+  assert.equal(store.renameBookmark(ch2.id, 'فصل دوم — مشتق'), true);
+  assert.equal(store.bookmarks[1].title, 'فصل دوم — مشتق');
+  assert.equal(store.undo(), true);
+  assert.equal(store.bookmarks[1].title, 'Chapter 2');
+  assert.equal(store.redo(), true);
+  assert.equal(store.bookmarks[1].title, 'فصل دوم — مشتق');
+
+  // Toggle collapse does NOT dirty or push undo
+  store.markSaved();
+  store.toggleBookmarkCollapsed(ch1.id);
+  assert.equal(store.isDirty, false);
+
+  // Delete p0 (chapter cover page): child sec11 targeting surviving p1 MUST be promoted, NOT wiped!
+  assert.equal(store.deletePages([p0]), true);
+  assert.equal(store.bookmarks.some((b) => b.id === sec11.id), true, 'Surviving child bookmark must be promoted when parent page is deleted');
+  // Undo restores BOTH deleted page AND nested hierarchy
+  assert.equal(store.undo(), true);
+  assert.equal(store.pages.length, 4);
+  assert.equal(store.bookmarks[0].id, ch1.id);
+  assert.equal(store.bookmarks[0].children[0].id, sec11.id);
+
+  // Save (both editable: true AND editable: false) writes valid ISO 32000-1 UTF-16BE /Outlines
+  for (const editable of [true, false]) {
+    const saved = await savePdf({ sourcePdfBuffers: [srcBytes], store, editable });
+    const loaded = await PDFDocument.load(saved, { updateMetadata: false });
+    const outlines = loaded.catalog.lookup(PDFName.of('Outlines'), PDFDict);
+    assert.ok(outlines, `editable=${editable}: /Outlines missing from catalog`);
+    assert.equal(outlines.get(PDFName.of('Type')).toString(), '/Outlines');
+    const firstRef = outlines.get(PDFName.of('First'));
+    const lastRef = outlines.get(PDFName.of('Last'));
+    const firstItem = loaded.context.lookup(firstRef, PDFDict);
+    const lastItem = loaded.context.lookup(lastRef, PDFDict);
+    assert.equal(firstItem.get(PDFName.of('Title')).decodeText(), 'فصل اول — انتگرال');
+    assert.equal(lastItem.get(PDFName.of('Title')).decodeText(), 'فصل دوم — مشتق');
+    assert.equal(firstItem.get(PDFName.of('Title')) instanceof PDFHexString, true);
+    // ch1 is collapsed with 1 child -> /Count must be negative (-1), root visible /Count must be 2
+    assert.equal(firstItem.get(PDFName.of('Count')).asNumber(), -1);
+    assert.equal(outlines.get(PDFName.of('Count')).asNumber(), 2);
+    // Linked list Prev/Next symmetry
+    assert.equal(firstItem.get(PDFName.of('Next')).toString(), lastRef.toString());
+    assert.equal(lastItem.get(PDFName.of('Prev')).toString(), firstRef.toString());
+    // Zoom-preserving /XYZ dest
+    const dest = loaded.context.lookup(firstItem.get(PDFName.of('Dest')), PDFArray);
+    assert.equal(dest.get(1).toString(), '/XYZ');
+    assert.equal(dest.get(0).toString(), loaded.getPages()[0].ref.toString());
+    // Leaf node omits /Count
+    assert.equal(lastItem.has(PDFName.of('Count')), false);
+  }
+});
+
+test('v0.3.0 Feature #5 & #6: revision-accurate isDirty, unsaved guard, URL canonicalization, fingerprints & deleted-file detection', async () => {
+  // 1) Revision-accurate isDirty
+  const store = new AnnotationStore();
+  store.loadDocument([{ sourceDocIndex: 0, sourcePageIndex: 0, widthPt: 600, heightPt: 800 }], { title: 'Doc' });
+  const pid = store.pages[0].id;
+  assert.equal(store.isDirty, false);
+
+  // No-op metadata & rotation must NOT mark dirty
+  store.updateMetadata({ title: 'Doc' });
+  assert.equal(store.isDirty, false);
+  store.rotatePages([pid], 360);
+  assert.equal(store.isDirty, false);
+
+  // Draw + Undo -> cleanly returns to isDirty === false!
+  store.addAnnotation(pid, { type: 'draw', color: '#111', strokeWidth: 2, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+  assert.equal(store.isDirty, true);
+  store.undo();
+  assert.equal(store.isDirty, false);
+  store.redo();
+  assert.equal(store.isDirty, true);
+  store.markSaved();
+  assert.equal(store.isDirty, false);
+  store.undo();
+  assert.equal(store.isDirty, true);
+  store.redo();
+  assert.equal(store.isDirty, false);
+
+  // cancelPageTransaction restores clean state
+  store.beginPageTransaction(pid);
+  store.replacePageAnnotations(pid, [], false, true);
+  store.cancelPageTransaction();
+  assert.equal(store.isDirty, false);
+
+  // markDirty() (for Pro Tools) marks dirty
+  store.markDirty();
+  assert.equal(store.isDirty, true);
+
+  // beforeunload + #unsaved-modal wired in app.js & viewer.html
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src', 'viewer', 'app.js'), 'utf8');
+  const viewerHtml = fs.readFileSync(path.join(ROOT, 'src', 'viewer.html'), 'utf8');
+  assert.match(appSrc, /addEventListener\('beforeunload'/);
+  assert.match(viewerHtml, /id="unsaved-modal"/);
+
+  // 2) URL canonicalization for file:// overwrite keys (ignores http/https)
+  assert.equal(canonicalizeLocalFileUrl('https://example.com/a.pdf'), null);
+  const k1 = canonicalizeLocalFileUrl('file:///home/alas/My%20Notes/%D8%AF%D8%B1%D8%B3.pdf#page=3');
+  const k2 = canonicalizeLocalFileUrl('file:///home/alas/My Notes/درس.pdf?v=2');
+  assert.equal(k1.key, k2.key);
+  assert.equal(k1.fileName, 'درس.pdf');
+  const win1 = canonicalizeLocalFileUrl('file:///C:/Users/Ali/doc.pdf');
+  const win2 = canonicalizeLocalFileUrl('file:///c%3A/Users/Ali/doc.pdf');
+  assert.equal(win1.key, win2.key);
+  assert.equal(sanitizeSuggestedFilename('my/bad:file*name?.pdf'), 'my_bad_file_name_.pdf');
+
+  // 3) Fingerprint & deleted-file detection
+  if (!globalThis.crypto?.subtle && crypto.webcrypto) {
+    globalThis.crypto = crypto.webcrypto;
+  }
+  const bytesA = new Uint8Array(1024).fill(42);
+  const bytesB = new Uint8Array(1024).fill(42);
+  const bytesC = new Uint8Array(1024).fill(99);
+  const fpA = await computeBufferFingerprint(bytesA);
+  const fpB = await computeBufferFingerprint(bytesB);
+  const fpC = await computeBufferFingerprint(bytesC);
+  assert.equal(fingerprintsMatch(fpA, fpB), true);
+  assert.equal(fingerprintsMatch(fpA, fpC), false);
+
+  const missingHandle = {
+    getFile: async () => { const e = new Error('gone'); e.name = 'NotFoundError'; throw e; },
+  };
+  assert.deepEqual(await verifyFileHandleExists(missingHandle), { exists: false, reason: 'not-found' });
+  const liveHandle = { getFile: async () => ({ size: 1024 }) };
+  assert.equal((await verifyFileHandleExists(liveHandle)).exists, true);
+
+  // 4) resolveFileInTrustedDirs strictly passes { create: false }, detects missing & rejects mismatch
+  const createFlagsSeen = [];
+  const makeMockFileHandle = (dataBytes) => ({
+    kind: 'file',
+    name: 'درس.pdf',
+    getFile: async () => ({
+      size: dataBytes.byteLength,
+      arrayBuffer: async () => dataBytes.buffer.slice(dataBytes.byteOffset, dataBytes.byteOffset + dataBytes.byteLength),
+      slice: (s, e) => ({
+        arrayBuffer: async () => dataBytes.slice(s, e).buffer,
+      }),
+    }),
+  });
+  const makeDirHandle = (subFileHandle, throwMissing = false) => ({
+    kind: 'directory',
+    name: 'My Notes',
+    queryPermission: async () => 'granted',
+    requestPermission: async () => 'granted',
+    getDirectoryHandle: async (_n, opts) => { createFlagsSeen.push(opts?.create); return makeDirHandle(subFileHandle, throwMissing); },
+    getFileHandle: async (_n, opts) => {
+      createFlagsSeen.push(opts?.create);
+      if (throwMissing) { const e = new Error('missing'); e.name = 'NotFoundError'; throw e; }
+      return subFileHandle;
+    },
+  });
+
+  const matched = await resolveFileInTrustedDirs(k1, fpA, [{ id: 'd1', nameNfc: 'My Notes', handle: makeDirHandle(makeMockFileHandle(bytesA)) }]);
+  assert.equal(matched.status, 'matched');
+  assert.ok(createFlagsSeen.every((f) => f === false), 'Must strictly pass { create: false }');
+
+  const conflict = await resolveFileInTrustedDirs(k1, fpA, [{ id: 'd2', nameNfc: 'My Notes', handle: makeDirHandle(makeMockFileHandle(bytesC)) }]);
+  assert.equal(conflict.status, 'conflict');
+
+  const missing = await resolveFileInTrustedDirs(k1, fpA, [{ id: 'd3', nameNfc: 'My Notes', handle: makeDirHandle(null, true) }]);
+  assert.equal(missing.status, 'missing');
+});
+
+test('v0.3.0 Second-Pass Audit Regression Guards', async () => {
+  // 1) markSaved(saveRev) preserves mid-save edits instead of falsely clearing isDirty
+  const store = new AnnotationStore();
+  store.loadDocument([{ isBlank: true, sourceDocIndex: -1, sourcePageIndex: -1, widthPt: 600, heightPt: 800 }]);
+  const pid = store.pages[0].id;
+  store.addAnnotation(pid, { type: 'draw', color: '#111827', strokeWidth: 2, points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] });
+  const saveRev = store._currentRev;
+  // Simulate user editing while savePdf() is in flight
+  store.addAnnotation(pid, { type: 'draw', color: '#1473e6', strokeWidth: 2, points: [{ x: 0.3, y: 0.3 }, { x: 0.4, y: 0.4 }] });
+  store.markSaved(saveRev);
+  assert.equal(store.isDirty, true, 'Mid-save edits must keep isDirty === true when markSaved(saveRev) resolves');
+  store.markSaved(store._currentRev);
+  assert.equal(store.isDirty, false);
+
+  // 2) MathJax \newcommand isolation (no Redefinition error) & \tag{1} finite numeric viewBox
+  const macroRes = await renderLatexToPng('\\newcommand{\\R}{\\mathbb{R}} \\R^2', {
+    color: '#111827',
+    transparentBg: true,
+    fontSizePt: 22,
+  });
+  assert.ok(macroRes && typeof macroRes.svg === 'string' && macroRes.svg.startsWith('<svg'));
+  assert.equal(macroRes.hasError, false);
+  const macroRes2 = await renderLatexToPng('\\newcommand{\\R}{\\mathbb{R}} \\R^3', {
+    color: '#111827',
+    transparentBg: true,
+    fontSizePt: 22,
+  });
+  assert.equal(macroRes2.hasError, false, 'Repeated \\newcommand must stay isolated and never throw Redefinition');
+
+  const tagRes = await renderLatexToPng('a = b \\tag{1}', {
+    color: '#111827',
+    transparentBg: true,
+    fontSizePt: 22,
+  });
+  assert.ok(Number.isFinite(tagRes.widthPt) && tagRes.widthPt > 0);
+  assert.ok(Number.isFinite(tagRes.heightPt) && tagRes.heightPt > 0);
+  const vbMatch = tagRes.svg.match(/viewBox="([^"]+)"/);
+  assert.ok(vbMatch, 'Tagged equation SVG must carry a valid viewBox');
+  const vbNums = vbMatch[1].trim().split(/\s+/).map(Number);
+  assert.equal(vbNums.length, 4);
+  assert.ok(vbNums.every((n) => Number.isFinite(n)), `viewBox must be numeric without NaN: ${vbMatch[1]}`);
+
+  // 3) Rotated (90°) page math annotation + targetPageId: null chapter header bookmark survive savePdf()
+  const rotStore = new AnnotationStore();
+  const srcBytes = await makeSamplePdfBytes(1);
+  rotStore.loadDocument([{ sourceDocIndex: 0, sourcePageIndex: 0, rotation: 90, widthPt: 600, heightPt: 800 }]);
+  const rPid = rotStore.pages[0].id;
+  rotStore.addAnnotation(rPid, {
+    type: 'math',
+    x: 0.2,
+    y: 0.3,
+    w: 0.3,
+    h: 0.1,
+    latex: 'E=mc^2',
+    color: '#111827',
+    fontSize: 20,
+    transparentBg: true,
+    dataUrl: TINY_PNG_DATA_URL,
+  });
+  rotStore.loadBookmarks([
+    {
+      id: 'hdr-1',
+      title: 'Section Header',
+      targetPageId: null,
+      destYNorm: null,
+      collapsed: false,
+      children: [
+        { id: 'ch-1', title: 'Page 1 Item', targetPageId: rPid, destYNorm: null, collapsed: false, children: [] },
+      ],
+    },
+  ]);
+  const savedRot = await savePdf({ sourcePdfBuffers: [srcBytes], store: rotStore, editable: true });
+  const loadedRot = await PDFDocument.load(savedRot, { updateMetadata: false });
+  const outlines = loadedRot.catalog.lookup(PDFName.of('Outlines'), PDFDict);
+  assert.ok(outlines, '/Outlines must preserve chapter header with valid child');
+  const hdrRef = outlines.get(PDFName.of('First'));
+  const hdrDict = loadedRot.context.lookup(hdrRef, PDFDict);
+  assert.equal(hdrDict.get(PDFName.of('Title')).decodeText(), 'Section Header');
+  const childDict = loadedRot.context.lookup(hdrDict.get(PDFName.of('First')), PDFDict);
+  assert.equal(childDict.get(PDFName.of('Title')).decodeText(), 'Page 1 Item');
+
+  // 4) resolveFileInTrustedDirs skips unrelated urlPrefixHint without querying permission or returning 'missing'
+  let permissionCalled = false;
+  const targetUrl = canonicalizeLocalFileUrl('file:///home/alas/Docs/Notes/lecture.pdf');
+  const skipped = await resolveFileInTrustedDirs(targetUrl, null, [
+    {
+      id: 'd-other',
+      nameNfc: 'Notes',
+      urlPrefixHint: ['tmp', 'Other', 'Notes'],
+      handle: {
+        kind: 'directory',
+        name: 'Notes',
+        queryPermission: async () => { permissionCalled = true; return 'granted'; },
+        requestPermission: async () => { permissionCalled = true; return 'granted'; },
+        getDirectoryHandle: async () => { throw new Error('Should not be traversed'); },
+        getFileHandle: async () => { const e = new Error('missing'); e.name = 'NotFoundError'; throw e; },
+      },
+    },
+  ]);
+  assert.deepEqual(skipped, { status: 'none' });
+  assert.equal(permissionCalled, false, 'Mismatched urlPrefixHint must skip permission query');
 });

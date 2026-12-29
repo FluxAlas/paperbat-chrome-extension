@@ -26,16 +26,76 @@ function normalizeRotation(deg) {
   return ((r % 360) + 360) % 360;
 }
 
+function clonePageEntry(p) {
+  return {
+    ...p,
+    template: p.template ? { ...p.template } : null,
+  };
+}
+
+function cloneBookmarkTree(nodes) {
+  if (!Array.isArray(nodes)) return [];
+  return nodes.map((n) => ({
+    id: n.id || makeId('bm'),
+    title: String(n.title ?? ''),
+    targetPageId: n.targetPageId ?? null,
+    destYNorm: typeof n.destYNorm === 'number' && Number.isFinite(n.destYNorm) ? n.destYNorm : null,
+    collapsed: Boolean(n.collapsed),
+    bold: Boolean(n.bold),
+    italic: Boolean(n.italic),
+    color: Array.isArray(n.color) && n.color.length === 3 ? n.color.slice() : null,
+    url: n.url || null,
+    children: cloneBookmarkTree(n.children || []),
+  }));
+}
+
+function findBookmarkLocation(nodes, targetId, parent = null) {
+  for (let i = 0; i < nodes.length; i++) {
+    if (nodes[i].id === targetId) return { list: nodes, index: i, node: nodes[i], parent };
+    const found = findBookmarkLocation(nodes[i].children, targetId, nodes[i]);
+    if (found) return found;
+  }
+  return null;
+}
+
+function isDescendantBookmark(rootNode, candidateId) {
+  if (!rootNode || !Array.isArray(rootNode.children)) return false;
+  for (const child of rootNode.children) {
+    if (child.id === candidateId || isDescendantBookmark(child, candidateId)) return true;
+  }
+  return false;
+}
+
+// Filters bookmark tree against a surviving pageId Set, promoting surviving children
+// when a parent chapter-cover page is removed or excluded.
+function filterBookmarksForPages(nodes, keepPageIds) {
+  const out = [];
+  for (const n of nodes || []) {
+    const keptChildren = filterBookmarksForPages(n.children || [], keepPageIds);
+    const keepSelf = n.targetPageId ? keepPageIds.has(n.targetPageId) : Boolean(n.url);
+    if (keepSelf) {
+      out.push({ ...n, children: keptChildren });
+    } else if (keptChildren.length) {
+      out.push(...keptChildren);
+    }
+  }
+  return out;
+}
+
 export class AnnotationStore {
   constructor(maxHistory = 120) {
     this.maxHistory = maxHistory;
     this.pages = [];
     this._pageMap = new Map(); // pageId -> { page, index }
     this.annotationsByPage = {};
+    this.bookmarks = [];
     this.formValues = {};
     this.metadata = { title: '', author: '', subject: '', keywords: '' };
     this.undoStack = [];
     this.redoStack = [];
+    this._revSeq = 0;
+    this._currentRev = 0;
+    this._savedRev = 0;
     this.isDirty = false;
     this._listeners = new Set();
     this._activeTx = null; // { pageId, beforeList }
@@ -60,11 +120,15 @@ export class AnnotationStore {
   }
 
   _pushCommand(cmd) {
+    cmd._beforeRev = this._currentRev;
+    cmd._afterRev = ++this._revSeq;
+    this._currentRev = cmd._afterRev;
     this.undoStack.push(cmd);
     if (this.undoStack.length > this.maxHistory) {
       this.undoStack.shift();
     }
     this.redoStack.length = 0;
+    this.isDirty = true;
   }
 
   // Shallow structural-sharing snapshot (never JSON-stringifies strokes or base64 images)
@@ -75,26 +139,29 @@ export class AnnotationStore {
     }
     return {
       kind: 'snapshot',
-      pages: this.pages.map((p) => ({ ...p })),
+      pages: this.pages.map(clonePageEntry),
       annotationsByPage: annsCopy,
+      bookmarks: cloneBookmarkTree(this.bookmarks),
       formValues: { ...this.formValues },
       metadata: { ...this.metadata },
     };
   }
 
   _restoreShallowSnapshot(snap) {
-    this.pages = snap.pages.map((p) => ({ ...p }));
+    this.pages = snap.pages.map(clonePageEntry);
     this._rebuildPageMap();
     const nextAnns = {};
     for (const [pid, list] of Object.entries(snap.annotationsByPage)) {
       nextAnns[pid] = list ? list.slice() : [];
     }
     this.annotationsByPage = nextAnns;
+    this.bookmarks = cloneBookmarkTree(snap.bookmarks);
     this.formValues = { ...snap.formValues };
     this.metadata = { ...snap.metadata };
   }
 
   pushSnapshot() {
+    if (this._activeTx) this.commitPageTransaction();
     this._pushCommand(this._shallowSnapshot());
   }
 
@@ -103,6 +170,7 @@ export class AnnotationStore {
   beginPageTransaction(pageId) {
     if (!this.getPage(pageId)) return false;
     if (this._activeTx && this._activeTx.pageId === pageId) return true;
+    if (this._activeTx) this.commitPageTransaction();
     const beforeList = (this.annotationsByPage[pageId] || []).slice();
     this._activeTx = { pageId, beforeList, touched: false };
     return true;
@@ -120,7 +188,6 @@ export class AnnotationStore {
       before: tx.beforeList,
       after: afterList,
     });
-    this.isDirty = true;
     this._emit('annotation', { scope: 'annotation', pageId: tx.pageId });
     return true;
   }
@@ -131,6 +198,7 @@ export class AnnotationStore {
     this._activeTx = null;
     if (tx.touched) {
       this.annotationsByPage[tx.pageId] = tx.beforeList.slice();
+      this.isDirty = this._currentRev !== this._savedRev;
       this._emit('annotation', { scope: 'annotation', pageId: tx.pageId });
     }
   }
@@ -183,6 +251,11 @@ export class AnnotationStore {
       return { scope: 'annotation', pageId: cmd.pageId };
     }
 
+    if (cmd.kind === 'bookmarks') {
+      this.bookmarks = cloneBookmarkTree(isUndo ? cmd.before : cmd.after);
+      return { scope: 'bookmarks' };
+    }
+
     if (cmd.kind === 'meta') {
       this.metadata = { ...(isUndo ? cmd.before : cmd.after) };
       return { scope: 'metadata' };
@@ -191,6 +264,8 @@ export class AnnotationStore {
     if (cmd.kind === 'snapshot') {
       // Legacy snapshot command (e.g. from external pushSnapshot + mutate)
       const currentSnap = this._shallowSnapshot();
+      currentSnap._beforeRev = cmd._beforeRev;
+      currentSnap._afterRev = cmd._afterRev;
       this._restoreShallowSnapshot(cmd);
       return { scope: 'pages', reverseCmd: currentSnap };
     }
@@ -204,7 +279,8 @@ export class AnnotationStore {
     const cmd = this.undoStack.pop();
     const res = this._applyCommand(cmd, true);
     this.redoStack.push(res.reverseCmd || cmd);
-    this.isDirty = true;
+    this._currentRev = typeof cmd._beforeRev === 'number' ? cmd._beforeRev : 0;
+    this.isDirty = this._currentRev !== this._savedRev;
     this._emit('undo', { scope: res.scope, pageId: res.pageId || null });
     return true;
   }
@@ -215,17 +291,25 @@ export class AnnotationStore {
     const cmd = this.redoStack.pop();
     const res = this._applyCommand(cmd, false);
     this.undoStack.push(res.reverseCmd || cmd);
-    this.isDirty = true;
+    this._currentRev = typeof cmd._afterRev === 'number' ? cmd._afterRev : ++this._revSeq;
+    this.isDirty = this._currentRev !== this._savedRev;
     this._emit('redo', { scope: res.scope, pageId: res.pageId || null });
     return true;
   }
 
-  markSaved() {
-    this.isDirty = false;
+  markSaved(savedRev = this._currentRev) {
+    this._savedRev = typeof savedRev === 'number' ? savedRev : this._currentRev;
+    this.isDirty = this._currentRev !== this._savedRev;
     this._emit('saved', { scope: 'saved' });
   }
 
-  loadDocument(pages, metadata = {}) {
+  markDirty() {
+    this._currentRev = ++this._revSeq;
+    this.isDirty = true;
+    this._emit('dirty', { scope: 'dirty' });
+  }
+
+  loadDocument(pages, metadata = {}, bookmarks = []) {
     this._activeTx = null;
     this.pages = pages.map((p, idx) => ({
       id: p.id || makeId(`pg${idx + 1}`),
@@ -235,9 +319,11 @@ export class AnnotationStore {
       isBlank: Boolean(p.isBlank),
       widthPt: Number(p.widthPt) || 595.28,
       heightPt: Number(p.heightPt) || 841.89,
+      template: p.template ? { ...p.template } : null,
     }));
     this._rebuildPageMap();
     this.annotationsByPage = {};
+    this.bookmarks = cloneBookmarkTree(bookmarks);
     this.formValues = {};
     this.metadata = {
       title: metadata.title || '',
@@ -247,8 +333,100 @@ export class AnnotationStore {
     };
     this.undoStack = [];
     this.redoStack = [];
+    this._savedRev = this._currentRev;
     this.isDirty = false;
     this._emit('load', { scope: 'pages' });
+  }
+
+  loadBookmarks(tree) {
+    this.bookmarks = cloneBookmarkTree(tree);
+    this._emit('bookmarks', { scope: 'bookmarks' });
+  }
+
+  addBookmark({ title, targetPageId, parentId = null, destYNorm = null, index = null }) {
+    const cleanTitle = String(title || '').trim();
+    if (!cleanTitle || !targetPageId || !this.getPage(targetPageId)) return null;
+    const before = cloneBookmarkTree(this.bookmarks);
+    const node = {
+      id: makeId('bm'),
+      title: cleanTitle,
+      targetPageId,
+      destYNorm: typeof destYNorm === 'number' && Number.isFinite(destYNorm) ? Math.max(0, Math.min(1, destYNorm)) : null,
+      collapsed: false,
+      bold: false,
+      italic: false,
+      color: null,
+      url: null,
+      children: [],
+    };
+    let targetList = this.bookmarks;
+    if (parentId) {
+      const parentLoc = findBookmarkLocation(this.bookmarks, parentId);
+      if (parentLoc) {
+        parentLoc.node.collapsed = false;
+        targetList = parentLoc.node.children;
+      }
+    }
+    if (typeof index === 'number' && index >= 0 && index <= targetList.length) {
+      targetList.splice(index, 0, node);
+    } else {
+      targetList.push(node);
+    }
+    this._pushCommand({ kind: 'bookmarks', before, after: cloneBookmarkTree(this.bookmarks) });
+    this._emit('bookmarks', { scope: 'bookmarks' });
+    return node;
+  }
+
+  renameBookmark(bookmarkId, newTitle) {
+    const clean = String(newTitle || '').trim();
+    if (!clean) return false;
+    const loc = findBookmarkLocation(this.bookmarks, bookmarkId);
+    if (!loc || loc.node.title === clean) return false;
+    const before = cloneBookmarkTree(this.bookmarks);
+    loc.node.title = clean;
+    this._pushCommand({ kind: 'bookmarks', before, after: cloneBookmarkTree(this.bookmarks) });
+    this._emit('bookmarks', { scope: 'bookmarks' });
+    return true;
+  }
+
+  deleteBookmark(bookmarkId) {
+    const loc = findBookmarkLocation(this.bookmarks, bookmarkId);
+    if (!loc) return false;
+    const before = cloneBookmarkTree(this.bookmarks);
+    loc.list.splice(loc.index, 1);
+    this._pushCommand({ kind: 'bookmarks', before, after: cloneBookmarkTree(this.bookmarks) });
+    this._emit('bookmarks', { scope: 'bookmarks' });
+    return true;
+  }
+
+  toggleBookmarkCollapsed(bookmarkId) {
+    const loc = findBookmarkLocation(this.bookmarks, bookmarkId);
+    if (!loc || !loc.node.children.length) return false;
+    loc.node.collapsed = !loc.node.collapsed;
+    // Pure UI state toggle: never dirties document or pushes undo
+    this._emit('bookmarks', { scope: 'bookmarks' });
+    return true;
+  }
+
+  moveBookmark(bookmarkId, newParentId = null, index = null) {
+    const src = findBookmarkLocation(this.bookmarks, bookmarkId);
+    if (!src) return false;
+    if (newParentId === bookmarkId || isDescendantBookmark(src.node, newParentId)) return false;
+    const before = cloneBookmarkTree(this.bookmarks);
+    const [moved] = src.list.splice(src.index, 1);
+    let destList = this.bookmarks;
+    if (newParentId) {
+      const parentLoc = findBookmarkLocation(this.bookmarks, newParentId);
+      if (parentLoc) {
+        parentLoc.node.collapsed = false;
+        destList = parentLoc.node.children;
+      }
+    }
+    const pos = typeof index === 'number' ? Math.max(0, Math.min(destList.length, index)) : destList.length;
+    destList.splice(pos, 0, moved);
+    this._pushCommand({ kind: 'bookmarks', before, after: cloneBookmarkTree(this.bookmarks) });
+    this._emit('bookmarks', { scope: 'bookmarks' });
+    return true;
   }
 
   restoreEditableAnnotations(pagesData) {
@@ -267,27 +445,36 @@ export class AnnotationStore {
     }
     this.undoStack = [];
     this.redoStack = [];
+    this._savedRev = this._currentRev;
     this.isDirty = false;
     this._emit('restore', { scope: 'restore' });
     return total;
   }
 
-  appendSourcePages(newPages) {
+  appendSourcePages(newPages, appendedBookmarks = []) {
+    if (!Array.isArray(newPages) || !newPages.length) return [];
     this.pushSnapshot();
+    const created = [];
     for (const p of newPages) {
-      this.pages.push({
-        id: makeId('pg'),
+      const entry = {
+        id: p.id || makeId('pg'),
         sourceDocIndex: p.sourceDocIndex,
         sourcePageIndex: p.sourcePageIndex,
         rotation: normalizeRotation(p.rotation ?? 0),
         isBlank: Boolean(p.isBlank),
         widthPt: Number(p.widthPt) || 595.28,
         heightPt: Number(p.heightPt) || 841.89,
-      });
+        template: p.template ? { ...p.template } : null,
+      };
+      this.pages.push(entry);
+      created.push(entry);
+    }
+    if (Array.isArray(appendedBookmarks) && appendedBookmarks.length) {
+      this.bookmarks.push(...cloneBookmarkTree(appendedBookmarks));
     }
     this._rebuildPageMap();
-    this.isDirty = true;
     this._emit('pages', { scope: 'pages' });
+    return created;
   }
 
   getPage(pageId) {
@@ -447,7 +634,9 @@ export class AnnotationStore {
   }
 
   setFormValue(fieldName, value) {
+    if (this.formValues[fieldName] === value) return;
     this.formValues[fieldName] = value;
+    this._currentRev = ++this._revSeq;
     this.isDirty = true;
     this._emit('form', { scope: 'form' });
   }
@@ -455,22 +644,23 @@ export class AnnotationStore {
   updateMetadata(patch) {
     const before = { ...this.metadata };
     const after = { ...this.metadata, ...patch };
+    const changed = Object.keys(after).some((k) => after[k] !== before[k]);
+    if (!changed) return;
     this._pushCommand({ kind: 'meta', before, after });
     this.metadata = after;
-    this.isDirty = true;
     this._emit('metadata', { scope: 'metadata' });
   }
 
   rotatePages(pageIds, deltaDeg) {
+    const normDelta = normalizeRotation(deltaDeg);
+    if (normDelta === 0) return;
     const idSet = new Set(pageIds);
-    if (!idSet.size) return;
+    const matching = this.pages.filter((p) => idSet.has(p.id));
+    if (!matching.length) return;
     this.pushSnapshot();
-    for (const page of this.pages) {
-      if (idSet.has(page.id)) {
-        page.rotation = normalizeRotation(page.rotation + deltaDeg);
-      }
+    for (const page of matching) {
+      page.rotation = normalizeRotation(page.rotation + normDelta);
     }
-    this.isDirty = true;
     this._emit('pages', { scope: 'pages' });
   }
 
@@ -483,8 +673,10 @@ export class AnnotationStore {
     for (const id of idSet) {
       delete this.annotationsByPage[id];
     }
+    const keepIds = new Set(remaining.map((p) => p.id));
+    // Promote surviving child bookmarks up one level instead of wiping an entire chapter subtree
+    this.bookmarks = filterBookmarksForPages(this.bookmarks, keepIds);
     this._rebuildPageMap();
-    this.isDirty = true;
     this._emit('pages', { scope: 'pages' });
     return true;
   }
@@ -492,13 +684,15 @@ export class AnnotationStore {
   duplicatePages(pageIds) {
     const idSet = new Set(pageIds);
     if (!idSet.size) return;
+    const hasAny = this.pages.some((p) => idSet.has(p.id));
+    if (!hasAny) return;
     this.pushSnapshot();
     const next = [];
     for (const page of this.pages) {
       next.push(page);
       if (idSet.has(page.id)) {
         const cloneId = makeId('pg');
-        next.push({ ...page, id: cloneId });
+        next.push({ ...clonePageEntry(page), id: cloneId });
         if (this.annotationsByPage[page.id]) {
           this.annotationsByPage[cloneId] = this.annotationsByPage[page.id].map((a) => ({
             ...cloneAnnotationShallow(a),
@@ -509,31 +703,42 @@ export class AnnotationStore {
     }
     this.pages = next;
     this._rebuildPageMap();
-    this.isDirty = true;
     this._emit('pages', { scope: 'pages' });
   }
 
-  insertBlankAfter(afterPageId, widthPt = 595.28, heightPt = 841.89) {
+  insertPagesAt(index, pageSpecs) {
+    if (!Array.isArray(pageSpecs) || !pageSpecs.length) return [];
     this.pushSnapshot();
-    const blank = {
-      id: makeId('blank'),
+    const pos = Math.max(0, Math.min(this.pages.length, Number(index) || 0));
+    const inserted = pageSpecs.map((spec) => ({
+      id: spec.id || makeId('tpl'),
+      sourceDocIndex: spec.sourceDocIndex ?? -1,
+      sourcePageIndex: spec.sourcePageIndex ?? -1,
+      rotation: normalizeRotation(spec.rotation ?? 0),
+      isBlank: spec.isBlank !== undefined ? Boolean(spec.isBlank) : true,
+      widthPt: Number(spec.widthPt) || 595.28,
+      heightPt: Number(spec.heightPt) || 841.89,
+      template: spec.template ? { ...spec.template } : null,
+    }));
+    this.pages.splice(pos, 0, ...inserted);
+    this._rebuildPageMap();
+    this._emit('pages', { scope: 'pages' });
+    return inserted;
+  }
+
+  insertBlankAfter(afterPageId, widthPt = 595.28, heightPt = 841.89, template = null) {
+    const idx = afterPageId ? this.getPageIndex(afterPageId) : -1;
+    const targetIdx = idx >= 0 ? idx + 1 : this.pages.length;
+    const [created] = this.insertPagesAt(targetIdx, [{
       sourceDocIndex: -1,
       sourcePageIndex: -1,
       rotation: 0,
       isBlank: true,
       widthPt,
       heightPt,
-    };
-    const idx = afterPageId ? this.getPageIndex(afterPageId) : -1;
-    if (idx >= 0) {
-      this.pages.splice(idx + 1, 0, blank);
-    } else {
-      this.pages.push(blank);
-    }
-    this._rebuildPageMap();
-    this.isDirty = true;
-    this._emit('pages', { scope: 'pages' });
-    return blank;
+      template: template ? { ...template } : null,
+    }]);
+    return created;
   }
 
   reorderPage(fromIndex, toIndex) {
@@ -550,7 +755,6 @@ export class AnnotationStore {
     const [moved] = this.pages.splice(fromIndex, 1);
     this.pages.splice(toIndex, 0, moved);
     this._rebuildPageMap();
-    this.isDirty = true;
     this._emit('pages', { scope: 'pages' });
     return true;
   }
@@ -558,13 +762,14 @@ export class AnnotationStore {
   extractSubsetStore(pageIds) {
     const idSet = new Set(pageIds);
     const sub = new AnnotationStore();
-    sub.pages = this.pages.filter((p) => idSet.has(p.id)).map((p) => ({ ...p }));
+    sub.pages = this.pages.filter((p) => idSet.has(p.id)).map(clonePageEntry);
     sub._rebuildPageMap();
     for (const p of sub.pages) {
       if (this.annotationsByPage[p.id]) {
         sub.annotationsByPage[p.id] = this.annotationsByPage[p.id].map(cloneAnnotationShallow);
       }
     }
+    sub.bookmarks = filterBookmarksForPages(cloneBookmarkTree(this.bookmarks), idSet);
     sub.formValues = { ...this.formValues };
     sub.metadata = { ...this.metadata };
     return sub;

@@ -7,6 +7,12 @@ import {
   PDFName,
   PDFBool,
   PDFArray,
+  PDFDict,
+  PDFRef,
+  PDFHexString,
+  PDFNull,
+  PDFNumber,
+  PDFString,
   decodePDFRawStream,
   StandardFonts,
   LineCapStyle,
@@ -35,6 +41,7 @@ import {
   computePressureWidth,
   flattenStrokeToPts,
 } from './inkEngine.js';
+import { drawTemplateToPdfPage } from './paperTemplates.js';
 
 const PDF_CIRCLE_KAPPA = 0.55228475;
 
@@ -79,8 +86,10 @@ function appendPdfVariableWidthOps(ops, pdfPtsWithR) {
 }
 
 const ALASPDF_OVERLAY_KEY = PDFName.of('AlasPDFOverlay');
+const ALASPDF_OVERLAY_RES_KEY = PDFName.of('AlasPDFOverlayRes');
 const ALASPDF_STATE_KEY = PDFName.of('AlasPDFState');
 const ALASPDF_SCHEMA_VERSION = 1;
+const RESOURCE_CATS = ['Font', 'XObject', 'ExtGState'];
 
 export function hexToRgb(hex, fallback = '#1473e6') {
   const raw = String(hex || fallback).trim().replace(/^#/, '');
@@ -239,14 +248,188 @@ function drawArrowHead(page, tipX, tipY, fromX, fromY, size, color) {
 
 function isAlasOverlayStream(context, refOrObj) {
   const obj = context.lookup(refOrObj);
-  return Boolean(obj && obj.dict && obj.dict.get(ALASPDF_OVERLAY_KEY) === PDFBool.True);
+  return Boolean(obj && obj.dict && obj.dict.lookup(ALASPDF_OVERLAY_KEY) === PDFBool.True);
+}
+
+function collectPageContentStreamObjects(pageNode, context) {
+  const objs = [];
+  const raw = pageNode.get(PDFName.of('Contents'));
+  if (!raw) return objs;
+  const resolved = context.lookup(raw);
+  if (resolved instanceof PDFArray) {
+    for (let i = 0; i < resolved.size(); i++) {
+      const s = context.lookup(resolved.get(i));
+      if (s) objs.push(s);
+    }
+  } else if (resolved) {
+    objs.push(resolved);
+  }
+  return objs;
+}
+
+function snapshotResourceKeys(pageNode) {
+  const res = pageNode.Resources();
+  const snap = { Font: new Set(), XObject: new Set(), ExtGState: new Set() };
+  if (!res) return snap;
+  for (const cat of RESOURCE_CATS) {
+    const dict = res.lookupMaybe(PDFName.of(cat), PDFDict);
+    if (dict) {
+      for (const k of dict.keys()) snap[cat].add(k.asString());
+    }
+  }
+  return snap;
+}
+
+function purgeOverlayResourcesForStream(pageNode, context, streamObj) {
+  if (!streamObj || !streamObj.dict) return;
+  const overlayRes = streamObj.dict.lookupMaybe(ALASPDF_OVERLAY_RES_KEY, PDFDict);
+  if (!overlayRes) return;
+  const rawRes = pageNode.get(PDFName.of('Resources'));
+  if (!rawRes) return;
+  let res = context.lookupMaybe(rawRes, PDFDict);
+  if (!res) return;
+  // Clone indirect /Resources and touched sub-dicts so sibling pages sharing resources are never affected
+  if (rawRes instanceof PDFRef) {
+    res = res.clone(context);
+    pageNode.set(PDFName.of('Resources'), res);
+  }
+  for (const cat of RESOURCE_CATS) {
+    const catName = PDFName.of(cat);
+    const keyArr = overlayRes.lookupMaybe(catName, PDFArray);
+    if (!keyArr) continue;
+    const rawSub = res.get(catName);
+    let targetDict = context.lookupMaybe(rawSub, PDFDict);
+    if (!targetDict) continue;
+    if (rawSub instanceof PDFRef) {
+      targetDict = targetDict.clone(context);
+      res.set(catName, targetDict);
+    }
+    for (let i = 0; i < keyArr.size(); i++) {
+      const k = context.lookup(keyArr.get(i));
+      if (k instanceof PDFName) {
+        targetDict.delete(k);
+      }
+    }
+  }
+}
+
+function sanitizeOutlineNodes(nodes, pageMetaById) {
+  if (!Array.isArray(nodes) || !nodes.length) return [];
+  const out = [];
+  for (const n of nodes) {
+    if (!n || typeof n !== 'object') continue;
+    const validChildren = sanitizeOutlineNodes(n.children, pageMetaById);
+    const hasPage = Boolean(n.targetPageId && pageMetaById.has(n.targetPageId));
+    const safeUrl = typeof n.url === 'string' && /^https?:\/\//i.test(n.url) ? n.url : null;
+    if (!hasPage && !safeUrl && !validChildren.length) {
+      continue;
+    }
+    out.push({
+      title: String(n.title || '(Untitled)'),
+      targetPageId: hasPage ? n.targetPageId : null,
+      destYNorm: typeof n.destYNorm === 'number' && Number.isFinite(n.destYNorm) ? n.destYNorm : null,
+      collapsed: Boolean(n.collapsed),
+      bold: Boolean(n.bold),
+      italic: Boolean(n.italic),
+      color: Array.isArray(n.color) && n.color.length === 3 ? n.color : null,
+      url: hasPage ? null : safeUrl,
+      children: validChildren,
+    });
+  }
+  return out;
+}
+
+function writeOutlinesToPdf(outDoc, pageMetaById, rawBookmarks) {
+  const tree = sanitizeOutlineNodes(rawBookmarks, pageMetaById);
+  if (!tree.length) {
+    outDoc.catalog.delete(PDFName.of('Outlines'));
+    return;
+  }
+
+  // Pass 1: Pre-allocate indirect PDFRef for root and every node (ISO 32000-1 §12.3.3)
+  const rootRef = outDoc.context.nextRef();
+  const refMap = new WeakMap();
+  const allocRefs = (nodes) => {
+    for (const n of nodes) {
+      refMap.set(n, outDoc.context.nextRef());
+      if (n.children.length) allocRefs(n.children);
+    }
+  };
+  allocRefs(tree);
+
+  // Computes total open visible descendants (used for /Count sign rules)
+  const countOpenDescendants = (nodes) => {
+    let total = 0;
+    for (const n of nodes) {
+      total += 1;
+      if (n.children.length && !n.collapsed) {
+        total += countOpenDescendants(n.children);
+      }
+    }
+    return total;
+  };
+
+  // Pass 2: Build linked dictionaries with UTF-16BE Persian/Unicode titles & zoom-preserving /XYZ dests
+  const buildLevel = (nodes, parentRef) => {
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      const ref = refMap.get(node);
+      const spec = {
+        Title: PDFHexString.fromText(node.title),
+        Parent: parentRef,
+      };
+      if (i > 0) spec.Prev = refMap.get(nodes[i - 1]);
+      if (i < nodes.length - 1) spec.Next = refMap.get(nodes[i + 1]);
+
+      if (node.targetPageId && pageMetaById.has(node.targetPageId)) {
+        const meta = pageMetaById.get(node.targetPageId);
+        const yPdf = node.destYNorm !== null
+          ? Math.round((1 - Math.max(0, Math.min(1, node.destYNorm))) * meta.heightPt * 100) / 100
+          : Math.round(meta.heightPt * 100) / 100;
+        spec.Dest = outDoc.context.obj([meta.ref, PDFName.of('XYZ'), PDFNull, PDFNumber.of(yPdf), PDFNull]);
+      } else if (node.url) {
+        spec.A = outDoc.context.obj({
+          Type: PDFName.of('Action'),
+          S: PDFName.of('URI'),
+          URI: PDFString.of(node.url),
+        });
+      }
+
+      const flags = (node.italic ? 1 : 0) | (node.bold ? 2 : 0);
+      if (flags) spec.F = PDFNumber.of(flags);
+      if (node.color) spec.C = outDoc.context.obj(node.color.map((v) => PDFNumber.of(Math.max(0, Math.min(1, Number(v) || 0)))));
+
+      if (node.children.length > 0) {
+        spec.First = refMap.get(node.children[0]);
+        spec.Last = refMap.get(node.children[node.children.length - 1]);
+        const descCount = countOpenDescendants(node.children);
+        // Collapsed branches MUST carry negative /Count per ISO 32000-1 Table 153
+        spec.Count = PDFNumber.of(node.collapsed ? -descCount : descCount);
+        buildLevel(node.children, ref);
+      }
+
+      outDoc.context.assign(ref, outDoc.context.obj(spec));
+    }
+  };
+
+  buildLevel(tree, rootRef);
+
+  const rootCount = countOpenDescendants(tree);
+  outDoc.context.assign(rootRef, outDoc.context.obj({
+    Type: PDFName.of('Outlines'),
+    First: refMap.get(tree[0]),
+    Last: refMap.get(tree[tree.length - 1]),
+    Count: PDFNumber.of(rootCount),
+  }));
+  outDoc.catalog.set(PDFName.of('Outlines'), rootRef);
 }
 
 /**
  * Inspects a PDF buffer for embedded AlasPDF editable annotation state.
- * If found, strips only the tagged `/AlasPDFOverlay` content streams from every page so
- * the caller receives the spotless original base PDF plus the live JSON annotations
- * (ready to erase, move, resize, edit, and re-save without double-rendering or file bloat).
+ * If found, strips only the tagged `/AlasPDFOverlay` content streams (and ONLY the exact
+ * Resource entries those overlays added!) from every page so the caller receives the spotless
+ * original base PDF (including single-stream Xournal++ backgrounds & Form XObjects!) plus the
+ * live JSON annotations. Standard `/Outlines` bookmarks remain untouched in the catalog.
  */
 export async function extractEditableStateFromPdf(pdfBytes) {
   const arr = pdfBytes instanceof Uint8Array ? pdfBytes : new Uint8Array(pdfBytes);
@@ -268,11 +451,22 @@ export async function extractEditableStateFromPdf(pdfBytes) {
     }
 
     for (const page of pdfDoc.getPages()) {
+      const rawContentsRef = page.node.get(PDFName.of('Contents'));
+      if (!rawContentsRef) continue;
+      // Clone indirect PDFArray before mutating so shared source arrays are never corrupted
+      if (rawContentsRef instanceof PDFRef) {
+        const resolved = pdfDoc.context.lookup(rawContentsRef);
+        if (resolved instanceof PDFArray) {
+          page.node.set(PDFName.of('Contents'), resolved.clone(pdfDoc.context));
+        }
+      }
       const contents = page.node.Contents();
       if (!contents) continue;
       if (contents instanceof PDFArray) {
         for (let i = contents.size() - 1; i >= 0; i--) {
-          if (isAlasOverlayStream(pdfDoc.context, contents.get(i))) {
+          const item = contents.get(i);
+          if (isAlasOverlayStream(pdfDoc.context, item)) {
+            purgeOverlayResourcesForStream(page.node, pdfDoc.context, pdfDoc.context.lookup(item));
             contents.remove(i);
           }
         }
@@ -280,6 +474,7 @@ export async function extractEditableStateFromPdf(pdfBytes) {
           page.node.delete(PDFName.of('Contents'));
         }
       } else if (isAlasOverlayStream(pdfDoc.context, contents)) {
+        purgeOverlayResourcesForStream(page.node, pdfDoc.context, pdfDoc.context.lookup(contents));
         page.node.delete(PDFName.of('Contents'));
       }
     }
@@ -304,10 +499,16 @@ export async function savePdf({
   editable = true,
 }) {
   const outDoc = await PDFDocument.create();
-  const loadedSources = [];
-  for (const buf of sourcePdfBuffers) {
+  // Lazily parse ONLY source PDF buffers actually referenced by store.pages
+  const loadedSourcesMap = new Map();
+  async function getLoadedSource(idx) {
+    if (loadedSourcesMap.has(idx)) return loadedSourcesMap.get(idx);
+    const buf = sourcePdfBuffers?.[idx];
+    if (!buf) return null;
     const arr = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-    loadedSources.push(await PDFDocument.load(arr, { ignoreEncryption: true }));
+    const doc = await PDFDocument.load(arr, { ignoreEncryption: true });
+    loadedSourcesMap.set(idx, doc);
+    return doc;
   }
 
   // Embed standard fonts lazily
@@ -356,6 +557,7 @@ export async function savePdf({
   outDoc.setProducer('AlasPDF (based on Paperbat)');
 
   const editablePages = [];
+  const pageMetaById = new Map();
 
   for (const pageEntry of store.pages) {
     let pdfPage;
@@ -363,10 +565,14 @@ export async function savePdf({
 
     if (pageEntry.isBlank || pageEntry.sourceDocIndex < 0) {
       pdfPage = outDoc.addPage([pageEntry.widthPt || 595.28, pageEntry.heightPt || 841.89]);
+      if (pageEntry.template) {
+        // Render pure-vector template onto the permanent base stream BEFORE overlay isolation
+        drawTemplateToPdfPage(outDoc, pdfPage, pageEntry.template);
+      }
       totalRot = ((pageEntry.rotation || 0) % 360 + 360) % 360;
       if (totalRot) pdfPage.setRotation(degrees(totalRot));
     } else {
-      const srcDoc = loadedSources[pageEntry.sourceDocIndex];
+      const srcDoc = await getLoadedSource(pageEntry.sourceDocIndex);
       if (!srcDoc) continue;
       const [copied] = await outDoc.copyPages(srcDoc, [pageEntry.sourcePageIndex]);
       pdfPage = outDoc.addPage(copied);
@@ -376,46 +582,56 @@ export async function savePdf({
     }
 
     const { width: pw, height: ph } = pdfPage.getSize();
+    pageMetaById.set(pageEntry.id, { ref: pdfPage.ref, widthPt: pw, heightPt: ph, totalRot });
     const visualSize = totalRot === 90 || totalRot === 270
       ? { vw: ph, vh: pw }
       : { vw: pw, vh: ph };
     const annotations = store.getAnnotations(pageEntry.id);
 
+    // Strip any stale /AlasPDFOverlay tags inherited from merged editable AlasPDF pages
+    // so base/template content streams are NEVER deleted as overlays on reopen.
+    const baseStreams = collectPageContentStreamObjects(pdfPage.node, outDoc.context);
+    for (const s of baseStreams) {
+      if (s.dict?.has(ALASPDF_OVERLAY_KEY)) s.dict.delete(ALASPDF_OVERLAY_KEY);
+      if (s.dict?.has(ALASPDF_OVERLAY_RES_KEY)) s.dict.delete(ALASPDF_OVERLAY_RES_KEY);
+    }
+
+    let overlayStream = null;
+    let resBefore = null;
+
     if (editable) {
       editablePages.push({
         pageIndex: editablePages.length,
         annotations: JSON.parse(JSON.stringify(annotations)),
+        template: pageEntry.template ? { ...pageEntry.template } : null,
       });
       if (annotations.length > 0) {
-        // Record the page's original base content stream refs before pdf-lib adds any wrapper or overlay streams.
-        const origContents = pdfPage.node.Contents();
-        const origRefs = new Set();
-        if (origContents instanceof PDFArray) {
-          for (let i = 0; i < origContents.size(); i++) origRefs.add(origContents.get(i));
-        } else if (origContents) {
-          origRefs.add(origContents);
+        resBefore = snapshotResourceKeys(pdfPage.node);
+        // Disable pdf-lib's document-wide shared q/Q singletons; normalize safely ourselves
+        pdfPage.node.autoNormalizeCTM = false;
+        const rawContents = pdfPage.node.get(PDFName.of('Contents'));
+        if (rawContents instanceof PDFRef) {
+          const resolved = outDoc.context.lookup(rawContents);
+          if (resolved instanceof PDFArray) {
+            pdfPage.node.set(PDFName.of('Contents'), resolved.clone(outDoc.context));
+          }
+        }
+        // Wraps single indirect PDFRef->PDFStream (e.g. Xournal++) or inline stream into direct PDFArray
+        pdfPage.node.normalize();
+
+        if (baseStreams.length > 0) {
+          // Dedicated per-page tagged q/Q streams isolate base CTM/clip without touching base streams or shared singletons
+          const qStream = outDoc.context.contentStream([pushGraphicsState()], { AlasPDFOverlay: true });
+          const QStream = outDoc.context.contentStream([popGraphicsState()], { AlasPDFOverlay: true });
+          pdfPage.node.wrapContentStreams(
+            outDoc.context.register(qStream),
+            outDoc.context.register(QStream)
+          );
         }
 
-        // Let pdf-lib isolate base streams (q...Q) and create a fresh overlay stream, then tag every newly
-        // added stream with `/AlasPDFOverlay true` so reopening strips them cleanly with zero stream buildup.
-        pdfPage.getContentStream(false);
-        const updatedContents = pdfPage.node.Contents();
-        if (updatedContents instanceof PDFArray) {
-          for (let i = 0; i < updatedContents.size(); i++) {
-            const ref = updatedContents.get(i);
-            if (!origRefs.has(ref)) {
-              const streamObj = outDoc.context.lookup(ref);
-              if (streamObj && streamObj.dict) {
-                streamObj.dict.set(ALASPDF_OVERLAY_KEY, PDFBool.True);
-              }
-            }
-          }
-        } else if (updatedContents && !origRefs.has(updatedContents)) {
-          const streamObj = outDoc.context.lookup(updatedContents);
-          if (streamObj && streamObj.dict) {
-            streamObj.dict.set(ALASPDF_OVERLAY_KEY, PDFBool.True);
-          }
-        }
+        // Fresh dedicated overlay stream for all user annotations on this page
+        overlayStream = pdfPage.getContentStream(false);
+        overlayStream.dict.set(ALASPDF_OVERLAY_KEY, PDFBool.True);
       }
     }
 
@@ -425,9 +641,10 @@ export async function savePdf({
 
       if (ann.type === 'highlight') {
         const rects = Array.isArray(ann.rects) && ann.rects.length ? ann.rects : [{ x: ann.x, y: ann.y, w: ann.w, h: ann.h }];
+        const hlOp = typeof ann.opacity === 'number' ? opacity : 0.35;
         for (const r of rects) {
           const box = mapRectToPdf(r.x, r.y, r.w, r.h, pw, ph, totalRot);
-          pdfPage.drawRectangle({ ...box, color, opacity: ann.opacity ?? 0.35 });
+          pdfPage.drawRectangle({ ...box, color, opacity: hlOp });
         }
       } else if (ann.type === 'underline' || ann.type === 'strikeout') {
         const rects = Array.isArray(ann.rects) && ann.rects.length ? ann.rects : [{ x: ann.x, y: ann.y, w: ann.w, h: ann.h }];
@@ -557,21 +774,20 @@ export async function savePdf({
 
         if (isWinAnsiSafe(ann.text) && !isRtl) {
           const font = await getFont(Boolean(ann.bold), Boolean(ann.italic));
-          const anchor = mapPointToPdf(ann.x, ann.y, pw, ph, totalRot);
           const lines = String(ann.text).split(/\r?\n/);
           const lineH = fontSize * 1.3;
           lines.forEach((ln, idx) => {
-            const lineAnchor = mapPointToPdf(ann.x, ann.y + (idx * lineH) / visualSize.vh, pw, ph, totalRot);
+            // Map visual baseline point so text aligns accurately on rotated pages too
+            const lineAnchor = mapPointToPdf(ann.x, ann.y + (idx * lineH + fontSize) / visualSize.vh, pw, ph, totalRot);
             pdfPage.drawText(ln, {
               x: lineAnchor.x,
-              y: lineAnchor.y - fontSize,
+              y: lineAnchor.y,
               size: fontSize,
               font,
               color: hexToRgb(textColor),
               rotate: degrees(totalRot),
             });
           });
-          void anchor;
         } else if (renderTextToPng) {
           const rendered = await renderTextToPng({
             text: ann.text,
@@ -657,17 +873,47 @@ export async function savePdf({
       } else if ((ann.type === 'image' || ann.type === 'signature' || ann.type === 'math') && ann.dataUrl) {
         const { bytes, isPng } = dataUrlToBytes(ann.dataUrl);
         const embedded = isPng ? await outDoc.embedPng(bytes) : await outDoc.embedJpg(bytes);
-        const box = mapRectToPdf(ann.x, ann.y, ann.w, ann.h, pw, ph, totalRot);
+        const dw = ann.w * visualSize.vw;
+        const dh = ann.h * visualSize.vh;
+        const anchor = mapPointToPdf(ann.x, ann.y + ann.h, pw, ph, totalRot);
         pdfPage.drawImage(embedded, {
-          x: box.x,
-          y: box.y,
-          width: box.width,
-          height: box.height,
+          x: anchor.x,
+          y: anchor.y,
+          width: dw,
+          height: dh,
+          rotate: degrees(totalRot),
           opacity,
         });
       }
     }
+
+    // Record exact Resource keys added ONLY by this page's overlay so reopening purges orphaned PNG/ExtGState bloat
+    if (editable && overlayStream && resBefore) {
+      const resAfter = pdfPage.node.Resources();
+      if (resAfter) {
+        const addedRes = {};
+        let hasAdded = false;
+        for (const cat of RESOURCE_CATS) {
+          const dict = resAfter.lookupMaybe(PDFName.of(cat), PDFDict);
+          if (!dict) continue;
+          const addedKeys = [];
+          for (const k of dict.keys()) {
+            if (!resBefore[cat].has(k.asString())) addedKeys.push(k);
+          }
+          if (addedKeys.length) {
+            addedRes[cat] = outDoc.context.obj(addedKeys);
+            hasAdded = true;
+          }
+        }
+        if (hasAdded) {
+          overlayStream.dict.set(ALASPDF_OVERLAY_RES_KEY, outDoc.context.obj(addedRes));
+        }
+      }
+    }
   }
+
+  // Write standard ISO 32000-1 UTF-16BE /Outlines (works in both Editable Save and Save Copy!)
+  writeOutlinesToPdf(outDoc, pageMetaById, store.bookmarks);
 
   // Apply AcroForm values safely (never abort save on read-only/mismatched fields)
   const formEntries = Object.entries(store.formValues || {});

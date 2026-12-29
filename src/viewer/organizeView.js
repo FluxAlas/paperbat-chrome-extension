@@ -2,16 +2,20 @@
 // rotate, duplicate, delete, insert blank, merge PDF, and extract selected.
 
 export class OrganizeView {
-  constructor({ store, renderer, getLabels, onApplyChanges, onMergeFile, onExtractPages }) {
+  constructor({ store, renderer, getLabels, onApplyChanges, onMergeFile, onExtractPages, onRequestInsertPage, onWarnLastPage }) {
     this.store = store;
     this.renderer = renderer;
     this.getLabels = getLabels;
     this.onApplyChanges = onApplyChanges;
     this.onMergeFile = onMergeFile;
     this.onExtractPages = onExtractPages;
+    this.onRequestInsertPage = onRequestInsertPage || null;
+    this.onWarnLastPage = onWarnLastPage || (() => {});
     this.selectedIds = new Set();
     this.dragFromIndex = -1;
     this.modal = null;
+    this._io = null;
+    this._onEsc = null;
   }
 
   open() {
@@ -91,14 +95,24 @@ export class OrganizeView {
         }
       } else if (act === 'blank') {
         const after = [...this.selectedIds].pop() || this.store.pages[this.store.pages.length - 1]?.id;
-        this.store.insertBlankAfter(after);
-        this._renderGrid(modal.querySelector('.organize-grid'));
+        if (this.onRequestInsertPage) {
+          this.onRequestInsertPage(after, () => {
+            if (this.modal) this._renderGrid(this.modal.querySelector('.organize-grid'));
+          });
+        } else {
+          this.store.insertBlankAfter(after);
+          this._renderGrid(modal.querySelector('.organize-grid'));
+        }
       } else if (act === 'merge') {
         mergeInput.click();
       } else if (act === 'extract') {
         if (this.selectedIds.size) await this.onExtractPages([...this.selectedIds]);
       } else if (act === 'del') {
         if (this.selectedIds.size) {
+          if (this.selectedIds.size >= this.store.pages.length) {
+            this.onWarnLastPage();
+            return;
+          }
           this.store.deletePages([...this.selectedIds]);
           this.selectedIds.clear();
           this._renderGrid(modal.querySelector('.organize-grid'));
@@ -108,6 +122,13 @@ export class OrganizeView {
       }
     });
 
+    this._onEsc = (e) => {
+      if (e.key === 'Escape' && !document.getElementById('page-insert-modal')) {
+        e.stopPropagation();
+        this.close();
+      }
+    };
+    window.addEventListener('keydown', this._onEsc, true);
     document.body.appendChild(modal);
     this.modal = modal;
     this._renderGrid(modal.querySelector('.organize-grid'));
@@ -120,6 +141,10 @@ export class OrganizeView {
   }
 
   _renderGrid(grid) {
+    if (this._io) {
+      this._io.disconnect();
+      this._io = null;
+    }
     const t = this.getLabels();
     grid.textContent = '';
 
@@ -138,6 +163,7 @@ export class OrganizeView {
       },
       { root: grid, rootMargin: '300px' }
     );
+    this._io = io;
 
     this.store.pages.forEach((page, idx) => {
       const card = document.createElement('div');
@@ -163,7 +189,10 @@ export class OrganizeView {
         card.classList.add('dragging');
         e.dataTransfer.effectAllowed = 'move';
       });
-      card.addEventListener('dragend', () => card.classList.remove('dragging'));
+      card.addEventListener('dragend', () => {
+        card.classList.remove('dragging');
+        this.dragFromIndex = -1;
+      });
       card.addEventListener('dragover', (e) => {
         e.preventDefault();
         card.classList.add('drag-over');
@@ -185,6 +214,14 @@ export class OrganizeView {
   }
 
   close() {
+    if (this._io) {
+      this._io.disconnect();
+      this._io = null;
+    }
+    if (this._onEsc) {
+      window.removeEventListener('keydown', this._onEsc, true);
+      this._onEsc = null;
+    }
     if (this.modal) {
       this.modal.remove();
       this.modal = null;

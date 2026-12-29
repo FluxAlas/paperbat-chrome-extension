@@ -3,6 +3,7 @@
 // GPU-composited smooth zoom, and dedicated Low-End Device Mode for pre-2012 hardware.
 
 import * as pdfjsLib from 'pdfjs-dist';
+import { buildTemplatePdfBytes } from './paperTemplates.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL('pdf.worker.min.mjs');
 
@@ -90,11 +91,12 @@ export class VirtualPageManager {
 
     this.sourceDocs = []; // Array<PDFDocumentProxy>
     this.sourceBuffers = []; // Array<Uint8Array>
+    this._templateSourceCache = new Map(); // templateKey -> sourceDocIndex
     this.slots = new Map(); // pageId -> slot state
     this.visibleIds = new Set();
     this.lru = []; // pageId ordered oldest -> newest
     this.activeTasks = new Map(); // pageId -> RenderTask
-    this.inFlightPages = new Set(); // pageIds currently executing _renderPage
+    this.inFlightPages = new Map(); // pageId -> Symbol render token
     this.pendingQueue = []; // prioritized pageIds waiting for a concurrency slot
     this.renderQueueTimer = null;
     this.zoomSettleTimer = null;
@@ -172,12 +174,55 @@ export class VirtualPageManager {
       keywords: info.Keywords || '',
     });
 
+    // Hydrate hierarchical ISO 32000-1 /Outlines into AnnotationStore bound to stable pageIds
+    const outlineTree = await this.extractOutlineForPages(pdfDoc, this.store.pages);
+    if (outlineTree.length) {
+      this.store.loadBookmarks(outlineTree);
+    }
+
     this.renderScale = this.scale;
     this.rebuildSlots();
     this.scrollContainer.scrollTop = 0;
     this.currentPage = 1;
     this.onPageChange(1, this.store.pages.length);
     return { pdfDoc, info };
+  }
+
+  async ensureTemplateSourceDoc({ kind = 'blank', widthPt = 595.28, heightPt = 841.89, paperColor = 'white' } = {}) {
+    const key = `${kind}:${Math.round(widthPt * 10)}x${Math.round(heightPt * 10)}:${paperColor}`;
+    if (this._templateSourceCache.has(key)) {
+      return {
+        sourceDocIndex: this._templateSourceCache.get(key),
+        sourcePageIndex: 0,
+        rotation: 0,
+        isBlank: false,
+        widthPt,
+        heightPt,
+        template: { kind, paperColor },
+      };
+    }
+    const bytes = await buildTemplatePdfBytes({ kind, widthPt, heightPt, paperColor });
+    const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+    const doc = await pdfjsLib.getDocument({
+      data: copy.slice(),
+      cMapUrl: chrome.runtime.getURL('cmaps/'),
+      cMapPacked: true,
+      standardFontDataUrl: chrome.runtime.getURL('standard_fonts/'),
+      isEvalSupported: false,
+    }).promise;
+    const docIndex = this.sourceDocs.length;
+    this.sourceDocs.push(doc);
+    this.sourceBuffers.push(copy);
+    this._templateSourceCache.set(key, docIndex);
+    return {
+      sourceDocIndex: docIndex,
+      sourcePageIndex: 0,
+      rotation: 0,
+      isBlank: false,
+      widthPt,
+      heightPt,
+      template: { kind, paperColor },
+    };
   }
 
   async addSourceBuffer(bytes) {
@@ -194,9 +239,99 @@ export class VirtualPageManager {
     this.sourceBuffers.push(copy);
 
     const newPages = await readPageMetasBatched(doc, docIndex, 16);
-    this.store.appendSourcePages(newPages);
+    const created = this.store.appendSourcePages(newPages);
+    const mergedBookmarks = await this.extractOutlineForPages(doc, created);
+    if (mergedBookmarks.length) {
+      this.store.loadBookmarks([...this.store.bookmarks, ...mergedBookmarks]);
+    }
     this.rebuildSlots();
     return newPages.length;
+  }
+
+  async extractOutlineForPages(pdfDoc, targetPages) {
+    if (!pdfDoc || !Array.isArray(targetPages) || !targetPages.length) return [];
+    let rawOutline;
+    try {
+      rawOutline = (await pdfDoc.getOutline()) || [];
+    } catch {
+      return [];
+    }
+    if (!rawOutline.length) return [];
+
+    const refIndexCache = new Map();
+    const visited = new WeakSet();
+    let seq = 1;
+
+    const resolveItemTarget = async (item) => {
+      try {
+        if (!item?.dest) return { targetPageId: null, destYNorm: null };
+        const explicit = typeof item.dest === 'string'
+          ? await pdfDoc.getDestination(item.dest)
+          : item.dest;
+        if (!Array.isArray(explicit) || !explicit[0]) return { targetPageId: null, destYNorm: null };
+        const ref = explicit[0];
+        const refKey = typeof ref === 'object' && ref !== null && 'num' in ref
+          ? `${ref.num}_${ref.gen || 0}`
+          : null;
+        let idx;
+        if (refKey && refIndexCache.has(refKey)) {
+          idx = refIndexCache.get(refKey);
+        } else {
+          idx = await pdfDoc.getPageIndex(ref);
+          if (refKey) refIndexCache.set(refKey, idx);
+        }
+        const page = targetPages[idx];
+        if (!page) return { targetPageId: null, destYNorm: null };
+
+        let destYNorm = null;
+        const fitName = explicit[1]?.name || '';
+        const rawTop = fitName === 'XYZ' ? explicit[3] : (fitName === 'FitH' || fitName === 'FitBH' ? explicit[2] : null);
+        if (typeof rawTop === 'number' && Number.isFinite(rawTop) && page.heightPt > 0) {
+          destYNorm = Math.max(0, Math.min(1, 1 - rawTop / page.heightPt));
+        }
+        return { targetPageId: page.id, destYNorm };
+      } catch {
+        return { targetPageId: null, destYNorm: null };
+      }
+    };
+
+    const convertLevel = async (items) => {
+      const safeItems = [];
+      for (const it of items) {
+        if (!it || typeof it !== 'object' || visited.has(it)) continue;
+        visited.add(it);
+        safeItems.push(it);
+      }
+      const results = new Array(safeItems.length);
+      const BATCH = 32;
+      for (let start = 0; start < safeItems.length; start += BATCH) {
+        const chunk = safeItems.slice(start, start + BATCH);
+        const resolved = await Promise.all(chunk.map(async (it) => {
+          const { targetPageId, destYNorm } = await resolveItemTarget(it);
+          const safeUrl = typeof it.url === 'string' && /^https?:\/\//i.test(it.url) ? it.url : null;
+          const color = it.color && it.color.length === 3
+            ? [it.color[0] / 255, it.color[1] / 255, it.color[2] / 255]
+            : null;
+          const children = Array.isArray(it.items) && it.items.length ? await convertLevel(it.items) : [];
+          return {
+            id: `bm-${Date.now().toString(36)}-${seq++}`,
+            title: String(it.title || '').trim() || '(Untitled)',
+            targetPageId,
+            destYNorm,
+            collapsed: typeof it.count === 'number' && it.count < 0,
+            bold: Boolean(it.bold),
+            italic: Boolean(it.italic),
+            color,
+            url: targetPageId ? null : safeUrl,
+            children,
+          };
+        }));
+        for (let i = 0; i < resolved.length; i++) results[start + i] = resolved[i];
+      }
+      return results.filter((n) => n && (n.targetPageId || n.url || n.children.length));
+    };
+
+    return await convertLevel(rawOutline);
   }
 
   async getOutline() {
@@ -361,6 +496,7 @@ export class VirtualPageManager {
       el.dir = 'ltr';
       el.dataset.pageId = page.id;
       el.dataset.pageNumber = String(idx + 1);
+      el.dataset.paperTone = page.template?.paperColor || 'light';
       el.style.width = `${cssW}px`;
       el.style.height = `${cssH}px`;
 
@@ -515,8 +651,10 @@ export class VirtualPageManager {
     const pageEntry = this.store.getPage(pageId);
     if (!slot || !pageEntry) return;
 
-    this.inFlightPages.add(pageId);
+    const renderToken = Symbol('render');
+    this.inFlightPages.set(pageId, renderToken);
     const targetScale = this.renderScale;
+    let renderTask = null;
 
     try {
       if (pageEntry.isBlank) {
@@ -530,11 +668,12 @@ export class VirtualPageManager {
         slot.textLayerRendered = true;
         slot.inner.style.background = '#ffffff';
         this._touchLru(pageId);
+        this.onPageVisible(pageId);
         return;
       }
 
       const pdfPage = await this.getSourcePage(pageEntry);
-      if (!pdfPage || !this.visibleIds.has(pageId) || this.renderScale !== targetScale) return;
+      if (!pdfPage || !this.visibleIds.has(pageId) || this.renderScale !== targetScale || this.inFlightPages.get(pageId) !== renderToken) return;
 
       const cssScale = targetScale * (96 / 72);
       const viewport = pdfPage.getViewport({ scale: cssScale, rotation: (pdfPage.rotate + pageEntry.rotation) % 360 });
@@ -560,16 +699,18 @@ export class VirtualPageManager {
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, slot.canvas.width, slot.canvas.height);
 
-      const renderTask = pdfPage.render({
+      renderTask = pdfPage.render({
         canvasContext: ctx,
         viewport,
         transform: outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : null,
       });
       this.activeTasks.set(pageId, renderTask);
       await renderTask.promise;
-      this.activeTasks.delete(pageId);
+      if (this.activeTasks.get(pageId) === renderTask) {
+        this.activeTasks.delete(pageId);
+      }
 
-      if (this.renderScale !== targetScale) return;
+      if (this.renderScale !== targetScale || this.inFlightPages.get(pageId) !== renderToken) return;
       slot.pageBadge.style.display = 'none';
       slot.renderedScale = targetScale;
       slot.renderedRotation = pageEntry.rotation;
@@ -590,11 +731,15 @@ export class VirtualPageManager {
       // Render AcroForm inputs overlay
       await this._renderFormFields(pdfPage, viewport, slot.formLayer);
     } catch (err) {
-      this.activeTasks.delete(pageId);
+      if (renderTask && this.activeTasks.get(pageId) === renderTask) {
+        this.activeTasks.delete(pageId);
+      }
       if (err && err.name === 'RenderingCancelledException') return;
       this.onRenderError(err);
     } finally {
-      this.inFlightPages.delete(pageId);
+      if (this.inFlightPages.get(pageId) === renderToken) {
+        this.inFlightPages.delete(pageId);
+      }
       this._pumpRenderQueue();
     }
   }
@@ -752,13 +897,18 @@ export class VirtualPageManager {
     });
   }
 
-  jumpToPage(pageNumber) {
+  jumpToPage(pageNumber, yNorm = null) {
     const idx = Math.max(0, Math.min(this.store.pages.length - 1, pageNumber - 1));
     const page = this.store.pages[idx];
     if (!page) return;
     const slot = this.slots.get(page.id);
     if (slot) {
-      slot.el.scrollIntoView({ behavior: this.profile.scrollBehavior, block: 'start' });
+      if (typeof yNorm === 'number' && Number.isFinite(yNorm) && yNorm > 0.02) {
+        const targetTop = slot.el.offsetTop + Math.max(0, Math.min(0.95, yNorm)) * slot.el.offsetHeight - 16;
+        this.scrollContainer.scrollTo({ top: targetTop, behavior: this.profile.scrollBehavior });
+      } else {
+        slot.el.scrollIntoView({ behavior: this.profile.scrollBehavior, block: 'start' });
+      }
       this.currentPage = idx + 1;
       this.onPageChange(this.currentPage, this.store.pages.length);
     }
@@ -827,7 +977,21 @@ export class VirtualPageManager {
 
   async renderPageToJpegBytes(pageIndex, dpi = 140, quality = 0.72) {
     const pageEntry = this.store.pages[pageIndex];
-    if (!pageEntry || pageEntry.isBlank) return null;
+    if (!pageEntry) return null;
+    if (pageEntry.isBlank) {
+      const dims = this.store.getEffectiveDimensions(pageEntry);
+      const scale = dpi / 72;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.min(2800, Math.floor(dims.widthPt * scale)));
+      canvas.height = Math.max(1, Math.min(2800, Math.floor(dims.heightPt * scale)));
+      const ctx = canvas.getContext('2d', { alpha: false });
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+      canvas.width = 0;
+      canvas.height = 0;
+      return blob ? new Uint8Array(await blob.arrayBuffer()) : null;
+    }
     const pdfPage = await this.getSourcePage(pageEntry);
     if (!pdfPage) return null;
     const scale = dpi / 72;
@@ -936,6 +1100,7 @@ export class VirtualPageManager {
     }
     this.sourceDocs = [];
     this.sourceBuffers = [];
+    this._templateSourceCache.clear();
   }
 
   destroy() {
