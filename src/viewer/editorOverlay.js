@@ -26,6 +26,8 @@ import {
   isHighlighterLayerAnnotation,
   drawAnnotationToCanvas2D,
   hitTestVectorAnnotationAt,
+  computePressureWidth,
+  drawCapsuleCanvas2D,
 } from './inkEngine.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -101,6 +103,8 @@ export class EditorOverlayManager {
     this.italic = false;
     this.stabilizerEnabled = true;
     this.stabilizerStrength = 'very_low';
+    this.pressureEnabled = true;
+    this.pressureSensitivity = 50;
     this.eraserMode = 'partial';
     this.eraserRadius = 16;
     this.scale = 1.0;
@@ -234,6 +238,13 @@ export class EditorOverlayManager {
   setStabilizer(enabled, strength = this.stabilizerStrength) {
     this.stabilizerEnabled = Boolean(enabled);
     if (strength) this.stabilizerStrength = strength;
+  }
+
+  setPressure(enabled, sensitivity = this.pressureSensitivity) {
+    this.pressureEnabled = Boolean(enabled);
+    if (sensitivity !== undefined && sensitivity !== null) {
+      this.pressureSensitivity = Math.max(10, Math.min(100, Number(sensitivity) || 50));
+    }
   }
 
   setEraserMode(mode) {
@@ -1323,6 +1334,15 @@ export class EditorOverlayManager {
     const col = isHighlighter ? this.highlightColor : this.color;
     const op = isHighlighter ? this.highlightOpacity : 1;
     const useSmooth = isHighlighter ? true : this.stabilizerEnabled;
+    const usePressure = !isHighlighter && this.pressureEnabled;
+    const sens = this.pressureSensitivity;
+
+    const readPressure = (ev) => {
+      if (!usePressure || !ev || typeof ev.pressure !== 'number' || ev.pressure <= 0) return null;
+      if (ev.pointerType === 'pen') return ev.pressure;
+      if (Math.abs(ev.pressure - 0.5) > 0.015 && ev.pressure < 0.999) return ev.pressure;
+      return null;
+    };
 
     const stabilizer = new StrokeStabilizer({
       enabled: isHighlighter ? true : this.stabilizerEnabled,
@@ -1330,8 +1350,11 @@ export class EditorOverlayManager {
       vw,
       vh,
       strokeWidth: sw,
+      pressureEnabled: usePressure,
+      pressureSensitivity: sens,
     });
-    stabilizer.start({ x: startX, y: startY });
+    const startP = readPressure(startEvent);
+    stabilizer.start({ x: startX, y: startY }, startP, startEvent.pointerType === 'pen');
 
     const { ctx, pxW, pxH } = this._acquireActiveCanvas(overlay, vw, vh, { isHighlighter, opacity: op });
     // Draw live stroke at globalAlpha = 1; for highlighters CSS canvas opacity prevents joint double-darkening!
@@ -1342,19 +1365,25 @@ export class EditorOverlayManager {
     ctx.lineWidth = sw;
     ctx.globalAlpha = 1;
 
+    const startR = usePressure && startP !== null
+      ? Math.max(0.55, computePressureWidth(sw, stabilizer._fp, sens) * 0.5)
+      : Math.max(0.75, sw * 0.5);
+
     // Immediate tap dot feedback
     ctx.beginPath();
-    ctx.arc(startX * vw, startY * vh, Math.max(0.75, sw * 0.5), 0, Math.PI * 2);
+    ctx.arc(startX * vw, startY * vh, startR, 0, Math.PI * 2);
     ctx.fill();
 
     let drawnCount = 1;
     let prevMidX = startX * vw;
     let prevMidY = startY * vh;
+    let prevMidR = startR;
     let clearedDot = false;
     let drawRaf = null;
     let lastClientX = startX;
     let lastClientY = startY;
     let shiftLocked = Boolean(startEvent.shiftKey && isHighlighter);
+    const livePressureMode = usePressure && (startEvent.pointerType === 'pen' || startP !== null);
 
     const flushPreview = () => {
       drawRaf = null;
@@ -1368,6 +1397,54 @@ export class EditorOverlayManager {
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.clearRect(0, 0, pxW, pxH);
         ctx.restore();
+      }
+
+      if (livePressureMode || (usePressure && stabilizer._hasVariablePressure())) {
+        if (!useSmooth) {
+          for (let i = drawnCount; i < len; i++) {
+            const a = pts[i - 1];
+            const b = pts[i];
+            const ra = computePressureWidth(sw, a.p, sens) * 0.5;
+            const rb = computePressureWidth(sw, b.p, sens) * 0.5;
+            drawCapsuleCanvas2D(ctx, a.x * vw, a.y * vh, ra, b.x * vw, b.y * vh, rb);
+          }
+        } else {
+          for (let i = drawnCount; i < len; i++) {
+            const ctrl = pts[i - 1];
+            const nxt = pts[i];
+            const cx = ctrl.x * vw;
+            const cy = ctrl.y * vh;
+            const nx = nxt.x * vw;
+            const ny = nxt.y * vh;
+            const mx = (cx + nx) * 0.5;
+            const my = (cy + ny) * 0.5;
+            const ctrlR = computePressureWidth(sw, ctrl.p, sens) * 0.5;
+            const nxtR = computePressureWidth(sw, nxt.p, sens) * 0.5;
+            const midR = (ctrlR + nxtR) * 0.5;
+
+            const approxLen = Math.hypot(cx - prevMidX, cy - prevMidY) + Math.hypot(mx - cx, my - cy);
+            const steps = Math.max(1, Math.min(8, Math.ceil(approxLen / (this.lowEndMode ? 5 : 3))));
+            let sx = prevMidX;
+            let sy = prevMidY;
+            let sr = prevMidR;
+            for (let s = 1; s <= steps; s++) {
+              const t = s / steps;
+              const mt = 1 - t;
+              const qx = mt * mt * prevMidX + 2 * mt * t * cx + t * t * mx;
+              const qy = mt * mt * prevMidY + 2 * mt * t * cy + t * t * my;
+              const qr = mt * mt * prevMidR + 2 * mt * t * ctrlR + t * t * midR;
+              drawCapsuleCanvas2D(ctx, sx, sy, sr, qx, qy, qr);
+              sx = qx;
+              sy = qy;
+              sr = qr;
+            }
+            prevMidX = mx;
+            prevMidY = my;
+            prevMidR = midR;
+          }
+        }
+        drawnCount = len;
+        return;
       }
 
       ctx.beginPath();
@@ -1401,7 +1478,7 @@ export class EditorOverlayManager {
       const py = shiftLocked ? startY : pyRaw;
       lastClientX = px;
       lastClientY = py;
-      return stabilizer.push({ x: px, y: py });
+      return stabilizer.push({ x: px, y: py }, readPressure(ev), ev.pointerType === 'pen');
     };
 
     const onMove = (ev) => {
@@ -1437,9 +1514,9 @@ export class EditorOverlayManager {
         lastClientY = shiftLocked ? startY : pyRaw;
       }
 
-      const result = stabilizer.finish({ x: lastClientX, y: lastClientY });
+      const result = stabilizer.finish({ x: lastClientX, y: lastClientY }, readPressure(ev), ev?.pointerType === 'pen');
       if (result.points.length >= 1) {
-        const added = this.store.addAnnotation(pageId, {
+        const annData = {
           type: 'draw',
           isHighlighter,
           color: col,
@@ -1448,7 +1525,12 @@ export class EditorOverlayManager {
           points: result.points,
           isDot: result.isDot,
           smoothed: result.smoothed,
-        });
+        };
+        if (result.variableWidth) {
+          annData.variableWidth = true;
+          annData.pressureSensitivity = result.pressureSensitivity;
+        }
+        const added = this.store.addAnnotation(pageId, annData);
         if (added) {
           if (!state.gridDirty) state.grid.insert(added, vw, vh);
           this._appendPaintVectorAnnotation(pageId, state, added);

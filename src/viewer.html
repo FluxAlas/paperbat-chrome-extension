@@ -173,6 +173,29 @@
           <option value="very_high" id="opt-stab-vhigh">Very High (Lines &amp; Shapes)</option>
         </select>
         <span class="divider"></span>
+        <button type="button" class="stab-toggle active" id="btn-pressure-toggle" aria-pressed="true">
+          <span class="stab-icon">✒</span>
+          <span id="lbl-pressure">Pressure</span>
+          <span class="stab-pill" id="lbl-pressure-state">ON</span>
+        </button>
+        <div class="pressure-slider-box" id="pressure-slider-box" dir="ltr">
+          <input type="range" id="pressure-sensitivity-slider" class="subbar-range pressure-range" min="10" max="100" step="1" value="50" list="pressure-ticks" aria-label="Pen pressure sensitivity" />
+          <datalist id="pressure-ticks">
+            <option value="25"></option>
+            <option value="50"></option>
+            <option value="72"></option>
+            <option value="92"></option>
+          </datalist>
+          <div class="pressure-spots" id="pressure-spots" role="group" aria-label="Recommended handwriting spots">
+            <button type="button" class="pressure-spot spot-25" data-pressure-val="25" id="btn-pres-25" title="25% — Neat Notes"></button>
+            <button type="button" class="pressure-spot spot-50 recommended active" data-pressure-val="50" id="btn-pres-50" title="50% — Natural Handwriting (Recommended)"></button>
+            <button type="button" class="pressure-spot spot-72" data-pressure-val="72" id="btn-pres-72" title="72% — Fountain Pen"></button>
+            <button type="button" class="pressure-spot spot-92" data-pressure-val="92" id="btn-pres-92" title="92% — Calligraphy"></button>
+          </div>
+        </div>
+        <span class="range-val" id="pressure-sensitivity-val">50%</span>
+        <span class="pressure-hint" id="pressure-preset-hint">Natural</span>
+        <span class="divider"></span>
         <button type="button" class="top-btn" id="btn-quick-eraser">
           <svg class="tool-svg eraser-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path d="M14.7 4.3a2.4 2.4 0 0 1 3.4 0l2.6 2.6a2.4 2.4 0 0 1 0 3.4l-7.9 7.9a2 2 0 0 1-1.4.6H7.6a2 2 0 0 1-1.4-.6l-2.9-2.9a2.4 2.4 0 0 1 0-3.4l7.4-7.6z" fill="#f472b6" fill-opacity="0.34" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>

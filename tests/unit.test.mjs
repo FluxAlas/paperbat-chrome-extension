@@ -23,6 +23,8 @@ import {
   DEFAULT_PAGE_W,
   DEFAULT_PAGE_H,
   STABILIZER_PRESETS,
+  PRESSURE_PRESETS,
+  computePressureWidth,
   isStrokeDot,
   StrokeStabilizer,
   buildSvgPathD,
@@ -308,6 +310,11 @@ test('Built dist/ bundle is 100% standalone, rebranded to AlasPDF, and CSP-compl
   assert.ok(eraserOptCount >= 10, `Expected >= 10 fine-grained eraser presets, got ${eraserOptCount}`);
   assert.match(viewerHtml, /id="btn-low-end"/i, 'Missing Low-End Mode toggle in viewer topbar');
   assert.match(popupHtml, /id="low-end-toggle"/i, 'Missing Low-End Mode toggle in popup');
+  assert.match(viewerHtml, /id="btn-pressure-toggle"/i, 'Missing Pen Pressure toggle button');
+  assert.match(viewerHtml, /id="pressure-sensitivity-slider"/i, 'Missing Pen Pressure sensitivity slider');
+  for (const spot of [25, 50, 72, 92]) {
+    assert.match(viewerHtml, new RegExp(`data-pressure-val="${spot}"`), `Missing recommended pressure sweet-spot ${spot}%`);
+  }
   assert.match(viewerCss, /cursor:\s*var\(--eraser-cursor/, 'Eraser must use zero-latency hardware SVG cursor CSS variable');
   assert.match(viewerCss, /\[data-perf="low"\]/, 'viewer.css must define [data-perf="low"] Low-End Mode overrides');
 });
@@ -939,4 +946,95 @@ test('Open in Chrome Default Viewer bypass: strictly scoped to that single PDF i
   restored.markTabBypass(30, doc1Encoded);
   assert.equal(restored.clearTab(30), true);
   assert.deepEqual(restored.checkAndConsumeIfChanged(30, doc1Encoded), { bypassed: false, mutated: false });
+});
+
+test('PDF Annotator-style Pen Pressure Sensitivity: response curve, stabilizer, vector PDF export & eraser taper', async () => {
+  // 1) Curated handwriting sweet spots & monotonic pressure curve
+  assert.deepEqual(PRESSURE_PRESETS.map((x) => x.value), [25, 50, 72, 92]);
+  const wOff = computePressureWidth(3.0, 0.9, 0);
+  assert.equal(wOff, 3.0);
+  const wLight = computePressureWidth(3.0, 0.12, 72);
+  const wMid = computePressureWidth(3.0, 0.5, 72);
+  const wHeavy = computePressureWidth(3.0, 0.95, 72);
+  assert.ok(wLight < wMid && wMid < wHeavy, `Pressure width must rise monotonically: ${wLight} < ${wMid} < ${wHeavy}`);
+  assert.ok(computePressureWidth(3.0, 0.95, 92) > wHeavy, 'Higher sensitivity must increase dynamic swell');
+
+  // 2) Stylus input with varying pressure produces variableWidth=true with per-point `p`; mouse stays uniform
+  const vw = 600;
+  const vh = 800;
+  const stabPen = new StrokeStabilizer({
+    enabled: true,
+    strength: 'very_low',
+    vw,
+    vh,
+    strokeWidth: 3,
+    pressureEnabled: true,
+    pressureSensitivity: 72,
+  });
+  stabPen.start({ x: 0.1, y: 0.5 }, 0.15, true);
+  for (let i = 1; i <= 20; i++) {
+    const t = i / 20;
+    const p = 0.15 + Math.sin(t * Math.PI) * 0.8;
+    stabPen.push({ x: 0.1 + t * 0.6, y: 0.5 + Math.sin(t * 4) * 0.02 }, p, true);
+  }
+  const penRes = stabPen.finish({ x: 0.72, y: 0.5 }, 0.0, true); // synthetic 0.0 on pointerup ignored
+  assert.equal(penRes.variableWidth, true);
+  assert.equal(penRes.pressureSensitivity, 72);
+  assert.ok(penRes.points.every((pt) => typeof pt.p === 'number' && pt.p >= 0.04 && pt.p <= 1));
+
+  const stabMouse = new StrokeStabilizer({
+    enabled: true,
+    strength: 'very_low',
+    vw,
+    vh,
+    strokeWidth: 3,
+    pressureEnabled: true,
+    pressureSensitivity: 72,
+  });
+  stabMouse.start({ x: 0.1, y: 0.3 }, null, false);
+  stabMouse.push({ x: 0.4, y: 0.3 }, null, false);
+  const mouseRes = stabMouse.finish({ x: 0.7, y: 0.3 }, null, false);
+  assert.equal(mouseRes.variableWidth, false);
+  assert.equal(mouseRes.points[0].p, undefined);
+
+  // 3) Translate & Scale preserve per-point pressure
+  const store = new AnnotationStore();
+  store.loadDocument([{ isBlank: true, sourceDocIndex: -1, sourcePageIndex: -1, widthPt: vw, heightPt: vh }]);
+  const pid = store.pages[0].id;
+  const added = store.addAnnotation(pid, {
+    type: 'draw',
+    color: '#111827',
+    strokeWidth: 3,
+    smoothed: true,
+    variableWidth: true,
+    pressureSensitivity: 72,
+    points: penRes.points,
+  });
+  const moved = translateAnnotation(added, 0.05, 0.05);
+  assert.equal(moved.points[0].p, added.points[0].p);
+
+  // 4) Partial Eraser splits pressure stroke cleanly while preserving tapered per-point `p`
+  const erased = eraseStrokes([added], { x: 0.4, y: 0.45 }, { x: 0.4, y: 0.55 }, 14, 'partial', vw, vh);
+  assert.equal(erased.changed, true);
+  assert.equal(erased.annotations.length, 2);
+  assert.equal(erased.annotations[0].variableWidth, true);
+  assert.equal(erased.annotations[1].variableWidth, true);
+  assert.ok(erased.annotations[0].points.every((pt) => typeof pt.p === 'number'));
+  assert.ok(erased.annotations[1].points.every((pt) => typeof pt.p === 'number'));
+
+  // 5) Pure-vector PDF export + Editable Save round-trip (zero raster XObjects!)
+  const saved = await savePdf({ sourcePdfBuffers: [], store, editable: true });
+  const loaded = await PDFDocument.load(saved, { updateMetadata: false });
+  const stream = extractDecompressedPageStreams(loaded, 0);
+  assert.match(stream, /\bc\b/, 'Variable-width PDF vector path must emit cubic Bezier circle caps');
+  assert.match(stream, /\bf\b/, 'Variable-width PDF vector path must fill vector contour');
+  const resDict = loaded.getPages()[0].node.Resources();
+  const xobjs = resDict ? resDict.get(PDFName.of('XObject')) : null;
+  assert.equal(!xobjs || xobjs.dict.size === 0, true, 'Pressure-sensitive strokes must remain 100% vector (no raster XObjects)');
+
+  const reopened = await extractEditableStateFromPdf(saved);
+  assert.equal(reopened.hasEditableState, true);
+  assert.equal(reopened.pages[0].annotations[0].variableWidth, true);
+  assert.equal(reopened.pages[0].annotations[0].pressureSensitivity, 72);
+  assert.equal(typeof reopened.pages[0].annotations[0].points[0].p, 'number');
 });

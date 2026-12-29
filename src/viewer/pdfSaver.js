@@ -20,12 +20,63 @@ import {
   setLineJoin,
   setLineWidth,
   setStrokingColor,
+  setFillingColor,
   moveTo,
   lineTo,
   appendBezierCurve,
+  closePath,
   stroke,
+  fill,
 } from 'pdf-lib';
-import { isStrokeDot, dotCenter, buildPdfStrokeSegments } from './inkEngine.js';
+import {
+  isStrokeDot,
+  dotCenter,
+  buildPdfStrokeSegments,
+  computePressureWidth,
+  flattenStrokeToPts,
+} from './inkEngine.js';
+
+const PDF_CIRCLE_KAPPA = 0.55228475;
+
+function appendPdfCcwCircle(ops, cx, cy, r) {
+  const k = r * PDF_CIRCLE_KAPPA;
+  ops.push(
+    moveTo(cx + r, cy),
+    appendBezierCurve(cx + r, cy + k, cx + k, cy + r, cx, cy + r),
+    appendBezierCurve(cx - k, cy + r, cx - r, cy + k, cx - r, cy),
+    appendBezierCurve(cx - r, cy - k, cx - k, cy - r, cx, cy - r),
+    appendBezierCurve(cx + k, cy - r, cx + r, cy - k, cx + r, cy),
+    closePath()
+  );
+}
+
+function appendPdfVariableWidthOps(ops, pdfPtsWithR) {
+  if (!pdfPtsWithR.length) return;
+  appendPdfCcwCircle(ops, pdfPtsWithR[0].x, pdfPtsWithR[0].y, pdfPtsWithR[0].r);
+  for (let i = 1; i < pdfPtsWithR.length; i++) {
+    const a = pdfPtsWithR[i - 1];
+    const b = pdfPtsWithR[i];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const d = Math.hypot(dx, dy);
+    appendPdfCcwCircle(ops, b.x, b.y, b.r);
+    if (d > Math.abs(a.r - b.r) + 1e-3) {
+      const ang = Math.atan2(dy, dx);
+      const cosPhi = Math.max(-1, Math.min(1, (a.r - b.r) / d));
+      const phi = Math.acos(cosPhi);
+      const aL = ang + phi;
+      const aR = ang - phi;
+      // CCW quad in PDF coordinates (+Y up) so non-zero winding `f` fills solidly with zero holes
+      ops.push(
+        moveTo(a.x + a.r * Math.cos(aR), a.y + a.r * Math.sin(aR)),
+        lineTo(b.x + b.r * Math.cos(aR), b.y + b.r * Math.sin(aR)),
+        lineTo(b.x + b.r * Math.cos(aL), b.y + b.r * Math.sin(aL)),
+        lineTo(a.x + a.r * Math.cos(aL), a.y + a.r * Math.sin(aL)),
+        closePath()
+      );
+    }
+  }
+}
 
 const ALASPDF_OVERLAY_KEY = PDFName.of('AlasPDFOverlay');
 const ALASPDF_STATE_KEY = PDFName.of('AlasPDFState');
@@ -398,6 +449,8 @@ export async function savePdf({
       } else if (ann.type === 'draw' && Array.isArray(ann.points) && ann.points.length >= 1) {
         const thickness = Math.max(0.4, Number(ann.strokeWidth) || 2.5);
         const isHighlighter = Boolean(ann.isHighlighter);
+        const isVarWidth = Boolean(ann.variableWidth) && !isHighlighter;
+        const sens = ann.pressureSensitivity ?? 50;
         const treatAsDot = Boolean(ann.isDot) || isStrokeDot(ann.points, visualSize.vw, visualSize.vh, thickness);
 
         if (treatAsDot) {
@@ -405,13 +458,14 @@ export async function savePdf({
           // so every PDF reader (PDFium, PDF.js, Poppler, Acrobat, Preview, Hayro) renders dots reliably.
           const c = dotCenter(ann.points);
           const center = mapPointToPdf(c.x, c.y, pw, ph, totalRot);
+          const dotThick = isVarWidth ? computePressureWidth(thickness, c.p ?? ann.points[0]?.p, sens) : thickness;
           if (isHighlighter) {
             pdfPage.pushOperators(pushGraphicsState(), setGraphicsState(getStrokeOpacityGState(pdfPage, opacity, true)));
             // Omit `opacity` here so pdf-lib does not emit a second /GS operator overriding our Multiply + alpha ExtGState
             pdfPage.drawCircle({
               x: center.x,
               y: center.y,
-              size: Math.max(0.75, thickness * 0.5),
+              size: Math.max(0.65, dotThick * 0.5),
               color,
               borderWidth: 0,
             });
@@ -420,12 +474,31 @@ export async function savePdf({
             pdfPage.drawCircle({
               x: center.x,
               y: center.y,
-              size: Math.max(0.75, thickness * 0.5),
+              size: Math.max(0.65, dotThick * 0.5),
               color,
               opacity,
               borderWidth: 0,
             });
           }
+        } else if (isVarWidth) {
+          // Pure-vector variable-width calligraphy stroke (tangent capsules + CCW Bezier circles, 0 raster XObjects!)
+          const densePt = flattenStrokeToPts(ann.points, visualSize.vw, visualSize.vh, Boolean(ann.smoothed), 2.2);
+          const pdfPtsWithR = densePt.map((pt) => {
+            const mapped = mapPointToPdf(pt.x / visualSize.vw, pt.y / visualSize.vh, pw, ph, totalRot);
+            return {
+              x: mapped.x,
+              y: mapped.y,
+              r: Math.max(0.25, computePressureWidth(thickness, pt.p, sens) * 0.5),
+            };
+          });
+          const ops = [pushGraphicsState()];
+          if (opacity < 0.995) {
+            ops.push(setGraphicsState(getStrokeOpacityGState(pdfPage, opacity, false)));
+          }
+          ops.push(setFillingColor(color));
+          appendPdfVariableWidthOps(ops, pdfPtsWithR);
+          ops.push(fill(), popGraphicsState());
+          pdfPage.pushOperators(...ops);
         } else {
           // Pure vector Xournal++-style continuous Bezier/polyline path with Round Cap & Round Join
           const pdfPts = ann.points.map((p) => mapPointToPdf(p.x, p.y, pw, ph, totalRot));

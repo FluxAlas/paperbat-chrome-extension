@@ -16,15 +16,68 @@ export const STABILIZER_PRESETS = {
   very_high: { lagPt: 22.0, minStepPt: 1.8, simplifyEps: 1.5, smoothPasses: 3, snapGeometry: true },
 };
 
+// Curated handwriting & calligraphy sweet-spot presets for Pen Pressure Sensitivity (PDF Annotator-style)
+export const PRESSURE_PRESETS = [
+  { id: 'subtle', value: 25 },
+  { id: 'natural', value: 50 },
+  { id: 'fountain', value: 72 },
+  { id: 'calligraphy', value: 92 },
+];
+
+function roundP(p) {
+  return Math.round(Math.max(0.04, Math.min(1, p)) * 1000) / 1000;
+}
+
+export function computePressureWidth(baseWidth, pressure, sensitivityPct = 50) {
+  const base = Math.max(0.4, Number(baseWidth) || 2.5);
+  const s = Math.max(0, Math.min(1, (Number(sensitivityPct) || 0) / 100));
+  if (s <= 0.001 || typeof pressure !== 'number' || !Number.isFinite(pressure)) {
+    return base;
+  }
+  const p = Math.max(0.04, Math.min(1, pressure));
+  const pc = Math.pow(p, 0.85);
+  const minFactor = 1 - 0.72 * s;
+  const maxFactor = 1 + 0.95 * s;
+  return Math.max(0.35, base * (minFactor + (maxFactor - minFactor) * pc));
+}
+
+export function drawCapsuleCanvas2D(ctx, ax, ay, ra, bx, by, rb) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const d = Math.hypot(dx, dy);
+  if (d <= Math.abs(ra - rb) + 1e-4) {
+    const cx = ra >= rb ? ax : bx;
+    const cy = ra >= rb ? ay : by;
+    const r = Math.max(0.3, ra, rb);
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+  const ang = Math.atan2(dy, dx);
+  const cosPhi = Math.max(-1, Math.min(1, (ra - rb) / d));
+  const phi = Math.acos(cosPhi);
+  const aL = ang + phi;
+  const aR = ang - phi;
+  ctx.beginPath();
+  ctx.arc(ax, ay, Math.max(0.25, ra), aL, aR, false);
+  ctx.arc(bx, by, Math.max(0.25, rb), aR, aL, false);
+  ctx.closePath();
+  ctx.fill();
+}
+
 function toPt(p, vw, vh) {
-  return { x: p.x * vw, y: p.y * vh };
+  return typeof p.p === 'number'
+    ? { x: p.x * vw, y: p.y * vh, p: p.p }
+    : { x: p.x * vw, y: p.y * vh };
 }
 
 function toNorm(p, vw, vh) {
-  return {
-    x: Math.max(0, Math.min(1, p.x / vw)),
-    y: Math.max(0, Math.min(1, p.y / vh)),
-  };
+  const nx = Math.max(0, Math.min(1, p.x / vw));
+  const ny = Math.max(0, Math.min(1, p.y / vh));
+  return typeof p.p === 'number'
+    ? { x: nx, y: ny, p: roundP(p.p) }
+    : { x: nx, y: ny };
 }
 
 function distPt(a, b) {
@@ -58,11 +111,19 @@ export function dotCenter(points) {
   if (!Array.isArray(points) || points.length === 0) return { x: 0.5, y: 0.5 };
   let sx = 0;
   let sy = 0;
-  for (const p of points) {
-    sx += p.x;
-    sy += p.y;
+  let sp = 0;
+  let pCount = 0;
+  for (const pt of points) {
+    sx += pt.x;
+    sy += pt.y;
+    if (typeof pt.p === 'number') {
+      sp += pt.p;
+      pCount += 1;
+    }
   }
-  return { x: sx / points.length, y: sy / points.length };
+  const out = { x: sx / points.length, y: sy / points.length };
+  if (pCount > 0) out.p = roundP(sp / pCount);
+  return out;
 }
 
 function perpDistToSegment(p, a, b) {
@@ -309,7 +370,9 @@ export function snapGeometricShape(pts, vw, vh) {
 
 export function refineStroke(normPoints, vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_H, strength = 'very_low') {
   if (!Array.isArray(normPoints) || normPoints.length <= 2) {
-    return Array.isArray(normPoints) ? normPoints.map((p) => ({ x: p.x, y: p.y })) : [];
+    return Array.isArray(normPoints)
+      ? normPoints.map((p) => (typeof p.p === 'number' ? { x: p.x, y: p.y, p: p.p } : { x: p.x, y: p.y }))
+      : [];
   }
   const preset = STABILIZER_PRESETS[strength] || STABILIZER_PRESETS.very_low;
   let pts = normPoints.map((p) => toPt(p, vw, vh));
@@ -320,10 +383,16 @@ export function refineStroke(normPoints, vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_
       if (isMacroCorner(pts, i, 14.0, 0.35)) {
         next.push(pts[i]);
       } else {
-        next.push({
+        const blended = {
           x: 0.25 * pts[i - 1].x + 0.5 * pts[i].x + 0.25 * pts[i + 1].x,
           y: 0.25 * pts[i - 1].y + 0.5 * pts[i].y + 0.25 * pts[i + 1].y,
-        });
+        };
+        if (typeof pts[i].p === 'number') {
+          const pPrev = typeof pts[i - 1].p === 'number' ? pts[i - 1].p : pts[i].p;
+          const pNext = typeof pts[i + 1].p === 'number' ? pts[i + 1].p : pts[i].p;
+          blended.p = 0.25 * pPrev + 0.5 * pts[i].p + 0.25 * pNext;
+        }
+        next.push(blended);
       }
     }
     next.push(pts[pts.length - 1]);
@@ -335,13 +404,23 @@ export function refineStroke(normPoints, vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_
 }
 
 export class StrokeStabilizer {
-  constructor({ enabled = true, strength = 'very_low', vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_H, strokeWidth = 2.5 } = {}) {
+  constructor({
+    enabled = true,
+    strength = 'very_low',
+    vw = DEFAULT_PAGE_W,
+    vh = DEFAULT_PAGE_H,
+    strokeWidth = 2.5,
+    pressureEnabled = false,
+    pressureSensitivity = 50,
+  } = {}) {
     this.enabled = Boolean(enabled);
     this.strength = STABILIZER_PRESETS[strength] ? strength : 'very_low';
     this.vw = vw || DEFAULT_PAGE_W;
     this.vh = vh || DEFAULT_PAGE_H;
     this.strokeWidth = Number(strokeWidth) || 2.5;
     this.preset = STABILIZER_PRESETS[this.strength];
+    this.pressureEnabled = Boolean(pressureEnabled);
+    this.pressureSensitivity = Math.max(0, Math.min(100, Number(pressureSensitivity) || 50));
 
     this.points = [];
     this.rawPointsPt = [];
@@ -350,6 +429,10 @@ export class StrokeStabilizer {
     this._startY = 0;
     this._fx = 0;
     this._fy = 0;
+    this._fp = 0.5;
+    this._minP = 1;
+    this._maxP = 0;
+    this._sawNonDefaultP = false;
     this._prevRawX = 0;
     this._prevRawY = 0;
     this._lastRawX = 0;
@@ -361,11 +444,44 @@ export class StrokeStabilizer {
     this._minStepSq = this.preset.minStepPt * this.preset.minStepPt;
   }
 
-  start(normPt) {
+  _updatePressure(rawPressure, isPen = false) {
+    if (!this.pressureEnabled) return null;
+    if (typeof rawPressure !== 'number' || !Number.isFinite(rawPressure) || rawPressure <= 0) {
+      return this._fp;
+    }
+    const clamped = Math.max(0.04, Math.min(1, rawPressure));
+    if (isPen && Math.abs(clamped - 0.5) > 0.015) this._sawNonDefaultP = true;
+    if (!this._started) {
+      this._fp = clamped;
+    } else {
+      // Gentle EMA removes digitizer pressure jitter while keeping calligraphy nib response snappy
+      this._fp += 0.38 * (clamped - this._fp);
+    }
+    if (this._fp < this._minP) this._minP = this._fp;
+    if (this._fp > this._maxP) this._maxP = this._fp;
+    return this._fp;
+  }
+
+  _hasVariablePressure() {
+    if (!this.pressureEnabled || this.pressureSensitivity <= 0) return false;
+    return this._sawNonDefaultP || (this._maxP - this._minP) > 0.025;
+  }
+
+  _makePt(x, y) {
+    return this.pressureEnabled ? { x, y, p: roundP(this._fp) } : { x, y };
+  }
+
+  start(normPt, pressure = null, isPen = false) {
     const x = normPt.x;
     const y = normPt.y;
     const px = x * this.vw;
     const py = y * this.vh;
+    this._fp = 0.5;
+    this._minP = 1;
+    this._maxP = 0;
+    this._sawNonDefaultP = false;
+    this._started = false;
+    if (this.pressureEnabled) this._updatePressure(pressure, isPen);
     this._started = true;
     this._startX = px;
     this._startY = py;
@@ -378,16 +494,17 @@ export class StrokeStabilizer {
     this._lastEmitX = px;
     this._lastEmitY = py;
     this._maxRawSpreadSq = 0;
-    this.points = [{ x, y }];
+    this.points = [this._makePt(x, y)];
     this.rawPointsPt = this._collectRaw ? [{ x: px, y: py }] : [];
     return this.points;
   }
 
-  push(normPt) {
+  push(normPt, pressure = null, isPen = false) {
     if (!this._started) {
-      this.start(normPt);
+      this.start(normPt, pressure, isPen);
       return true;
     }
+    if (this.pressureEnabled) this._updatePressure(pressure, isPen);
     const vw = this.vw;
     const vh = this.vh;
     const rawX = normPt.x * vw;
@@ -411,7 +528,7 @@ export class StrokeStabilizer {
       const edx = rawX - this._lastEmitX;
       const edy = rawY - this._lastEmitY;
       if (edx * edx + edy * edy < 0.25) return false;
-      this.points.push({ x: normPt.x, y: normPt.y });
+      this.points.push(this._makePt(normPt.x, normPt.y));
       this._lastEmitX = rawX;
       this._lastEmitY = rawY;
       return true;
@@ -428,10 +545,10 @@ export class StrokeStabilizer {
     const edx = this._fx - this._lastEmitX;
     const edy = this._fy - this._lastEmitY;
     if (edx * edx + edy * edy >= this._minStepSq) {
-      this.points.push({
-        x: Math.max(0, Math.min(1, this._fx / vw)),
-        y: Math.max(0, Math.min(1, this._fy / vh)),
-      });
+      this.points.push(this._makePt(
+        Math.max(0, Math.min(1, this._fx / vw)),
+        Math.max(0, Math.min(1, this._fy / vh))
+      ));
       this._lastEmitX = this._fx;
       this._lastEmitY = this._fy;
       return true;
@@ -439,8 +556,15 @@ export class StrokeStabilizer {
     return false;
   }
 
-  finish(endNormPt = null) {
-    if (!this._started) return { points: [], isDot: false, smoothed: this.enabled };
+  finish(endNormPt = null, pressure = null, isPen = false) {
+    if (!this._started) {
+      return { points: [], isDot: false, smoothed: this.enabled, variableWidth: false, pressureSensitivity: this.pressureSensitivity };
+    }
+
+    // Ignore synthetic 0.0 pressure on pointerup; gently preserve last live pressure
+    if (this.pressureEnabled && typeof pressure === 'number' && pressure > 0.02) {
+      this._updatePressure(pressure, isPen);
+    }
 
     const vw = this.vw;
     const vh = this.vh;
@@ -462,20 +586,35 @@ export class StrokeStabilizer {
       }
     }
 
+    const varW = this._hasVariablePressure();
+    const stripIfUniform = (arr) => (varW ? arr : arr.map((pt) => ({ x: pt.x, y: pt.y })));
+
     const thresh = dotThresholdPt(this.strokeWidth);
     if (this._maxRawSpreadSq < thresh * thresh) {
-      const center = {
-        x: Math.max(0, Math.min(1, this._startX / vw)),
-        y: Math.max(0, Math.min(1, this._startY / vh)),
+      const cx = Math.max(0, Math.min(1, this._startX / vw));
+      const cy = Math.max(0, Math.min(1, this._startY / vh));
+      const center = varW ? { x: cx, y: cy, p: roundP(this._fp) } : { x: cx, y: cy };
+      return {
+        points: [center],
+        isDot: true,
+        smoothed: this.enabled,
+        variableWidth: varW,
+        pressureSensitivity: this.pressureSensitivity,
       };
-      return { points: [center], isDot: true, smoothed: this.enabled };
     }
 
     // In `very_high` mode, check geometric shape/line recognition on raw trajectory first
     if (this._collectRaw) {
       const snapped = snapGeometricShape(this.rawPointsPt, vw, vh);
       if (snapped) {
-        return { points: snapped.points, isDot: false, smoothed: snapped.smoothed, snappedShape: snapped.shapeKind };
+        return {
+          points: snapped.points,
+          isDot: false,
+          smoothed: snapped.smoothed,
+          snappedShape: snapped.shapeKind,
+          variableWidth: false,
+          pressureSensitivity: this.pressureSensitivity,
+        };
       }
     }
 
@@ -487,28 +626,52 @@ export class StrokeStabilizer {
           const midX = (this._fx + endX) * 0.5;
           const midY = (this._fy + endY) * 0.5;
           if (Math.hypot(midX - this._lastEmitX, midY - this._lastEmitY) >= 0.6) {
-            this.points.push({
-              x: Math.max(0, Math.min(1, midX / vw)),
-              y: Math.max(0, Math.min(1, midY / vh)),
-            });
+            this.points.push(this._makePt(
+              Math.max(0, Math.min(1, midX / vw)),
+              Math.max(0, Math.min(1, midY / vh))
+            ));
           }
         }
-        this.points.push({ x: endNormPt.x, y: endNormPt.y });
+        this.points.push(this._makePt(endNormPt.x, endNormPt.y));
       }
     }
 
     if (this.enabled && this.points.length >= 3) {
       const refined = refineStroke(this.points, vw, vh, this.strength);
       if (isStrokeDot(refined, vw, vh, this.strokeWidth)) {
-        return { points: [dotCenter(refined)], isDot: true, smoothed: true };
+        return {
+          points: stripIfUniform([dotCenter(refined)]),
+          isDot: true,
+          smoothed: true,
+          variableWidth: varW,
+          pressureSensitivity: this.pressureSensitivity,
+        };
       }
-      return { points: refined, isDot: false, smoothed: true };
+      return {
+        points: stripIfUniform(refined),
+        isDot: false,
+        smoothed: true,
+        variableWidth: varW,
+        pressureSensitivity: this.pressureSensitivity,
+      };
     }
 
     if (isStrokeDot(this.points, vw, vh, this.strokeWidth)) {
-      return { points: [dotCenter(this.points)], isDot: true, smoothed: this.enabled };
+      return {
+        points: stripIfUniform([dotCenter(this.points)]),
+        isDot: true,
+        smoothed: this.enabled,
+        variableWidth: varW,
+        pressureSensitivity: this.pressureSensitivity,
+      };
     }
-    return { points: this.points.slice(), isDot: false, smoothed: this.enabled };
+    return {
+      points: stripIfUniform(this.points.slice()),
+      isDot: false,
+      smoothed: this.enabled,
+      variableWidth: varW,
+      pressureSensitivity: this.pressureSensitivity,
+    };
   }
 }
 
@@ -567,14 +730,19 @@ export function buildPdfStrokeSegments(pdfPoints, smoothed = false) {
 export function flattenStrokeToPts(normPoints, vw, vh, smoothed = false, maxSegPt = 2.0) {
   const pts = normPoints.map((p) => toPt(p, vw, vh));
   if (pts.length <= 1) return pts;
+  const hasP = pts.some((pt) => typeof pt.p === 'number');
 
   const out = [pts[0]];
   const appendLine = (a, b) => {
     const d = distPt(a, b);
     const steps = Math.max(1, Math.ceil(d / maxSegPt));
+    const pa = typeof a.p === 'number' ? a.p : 0.5;
+    const pb = typeof b.p === 'number' ? b.p : 0.5;
     for (let s = 1; s <= steps; s++) {
       const t = s / steps;
-      out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+      const np = { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+      if (hasP) np.p = pa + (pb - pa) * t;
+      out.push(np);
     }
   };
 
@@ -586,19 +754,28 @@ export function flattenStrokeToPts(normPoints, vw, vh, smoothed = false, maxSegP
   let cur = pts[0];
   for (let i = 1; i < pts.length - 1; i++) {
     const ctrl = pts[i];
+    const nxt = pts[i + 1];
     const end = {
-      x: (ctrl.x + pts[i + 1].x) * 0.5,
-      y: (ctrl.y + pts[i + 1].y) * 0.5,
+      x: (ctrl.x + nxt.x) * 0.5,
+      y: (ctrl.y + nxt.y) * 0.5,
     };
+    const pCur = typeof cur.p === 'number' ? cur.p : 0.5;
+    const pCtrl = typeof ctrl.p === 'number' ? ctrl.p : 0.5;
+    const pNxt = typeof nxt.p === 'number' ? nxt.p : 0.5;
+    const pEnd = (pCtrl + pNxt) * 0.5;
+    if (hasP) end.p = pEnd;
+
     const approxLen = distPt(cur, ctrl) + distPt(ctrl, end);
     const steps = Math.max(2, Math.ceil(approxLen / maxSegPt));
     for (let s = 1; s <= steps; s++) {
       const t = s / steps;
       const mt = 1 - t;
-      out.push({
+      const np = {
         x: mt * mt * cur.x + 2 * mt * t * ctrl.x + t * t * end.x,
         y: mt * mt * cur.y + 2 * mt * t * ctrl.y + t * t * end.y,
-      });
+      };
+      if (hasP) np.p = mt * mt * pCur + 2 * mt * t * pCtrl + t * t * pEnd;
+      out.push(np);
     }
     cur = end;
   }
@@ -615,8 +792,10 @@ function clamp01(v) {
 export function getAnnotationBounds(ann, vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_H) {
   if (!ann) return null;
   if (ann.type === 'draw' && Array.isArray(ann.points) && ann.points.length >= 1) {
-    const padX = Math.max(2, (Number(ann.strokeWidth) || 2.5) * 0.6) / vw;
-    const padY = Math.max(2, (Number(ann.strokeWidth) || 2.5) * 0.6) / vh;
+    const baseSw = Number(ann.strokeWidth) || 2.5;
+    const maxSw = ann.variableWidth ? computePressureWidth(baseSw, 1, ann.pressureSensitivity ?? 50) : baseSw;
+    const padX = Math.max(2, maxSw * 0.6) / vw;
+    const padY = Math.max(2, maxSw * 0.6) / vh;
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const p of ann.points) {
       if (p.x < minX) minX = p.x;
@@ -741,7 +920,11 @@ export function findAnnotationsInRect(annotations, rectNorm, vw = DEFAULT_PAGE_W
 export function translateAnnotation(ann, dx, dy) {
   const copy = { ...ann };
   if (copy.type === 'draw' && Array.isArray(copy.points)) {
-    copy.points = copy.points.map((p) => ({ x: clamp01(p.x + dx), y: clamp01(p.y + dy) }));
+    copy.points = copy.points.map((p) => (
+      typeof p.p === 'number'
+        ? { x: clamp01(p.x + dx), y: clamp01(p.y + dy), p: p.p }
+        : { x: clamp01(p.x + dx), y: clamp01(p.y + dy) }
+    ));
     return copy;
   }
   if (Array.isArray(copy.rects)) {
@@ -768,7 +951,11 @@ export function scaleAnnotationInGroup(ann, oldBox, newBox) {
 
   const copy = { ...ann };
   if (copy.type === 'draw' && Array.isArray(copy.points)) {
-    copy.points = copy.points.map((p) => ({ x: mapX(p.x), y: mapY(p.y) }));
+    copy.points = copy.points.map((p) => (
+      typeof p.p === 'number'
+        ? { x: mapX(p.x), y: mapY(p.y), p: p.p }
+        : { x: mapX(p.x), y: mapY(p.y) }
+    ));
     return copy;
   }
   if (Array.isArray(copy.rects)) {
@@ -896,6 +1083,19 @@ export function isHighlighterLayerAnnotation(ann) {
   return ann.type === 'highlight' || (ann.type === 'draw' && Boolean(ann.isHighlighter));
 }
 
+const _varRenderCache = new WeakMap();
+
+function getVariableRenderPts(ann, vw, vh, lowEnd) {
+  const maxSeg = lowEnd ? 4.2 : 2.2;
+  const cached = _varRenderCache.get(ann);
+  if (cached && cached.vw === vw && cached.vh === vh && cached.maxSeg === maxSeg) {
+    return cached.pts;
+  }
+  const pts = flattenStrokeToPts(ann.points, vw, vh, Boolean(ann.smoothed), maxSeg);
+  _varRenderCache.set(ann, { vw, vh, maxSeg, pts });
+  return pts;
+}
+
 export function drawAnnotationToCanvas2D(ctx, ann, vw, vh, { selected = false, lowEnd = false } = {}) {
   if (!ann) return;
 
@@ -904,6 +1104,8 @@ export function drawAnnotationToCanvas2D(ctx, ann, vw, vh, { selected = false, l
     const col = ann.color || '#1473e6';
     const rawOp = typeof ann.opacity === 'number' ? ann.opacity : 1;
     const op = ann.isHighlighter && lowEnd ? Math.min(0.42, rawOp) : rawOp;
+    const isVar = Boolean(ann.variableWidth) && !ann.isHighlighter;
+    const sens = ann.pressureSensitivity ?? 50;
     const dot = Boolean(ann.isDot) || isStrokeDot(ann.points, vw, vh, sw);
 
     ctx.save();
@@ -911,7 +1113,8 @@ export function drawAnnotationToCanvas2D(ctx, ann, vw, vh, { selected = false, l
       const c = dotCenter(ann.points);
       const cx = c.x * vw;
       const cy = c.y * vh;
-      const r = Math.max(0.75, sw * 0.5);
+      const effSw = isVar ? computePressureWidth(sw, c.p ?? ann.points[0]?.p, sens) : sw;
+      const r = Math.max(0.65, effSw * 0.5);
       ctx.globalAlpha = op;
       ctx.fillStyle = col;
       ctx.beginPath();
@@ -923,6 +1126,39 @@ export function drawAnnotationToCanvas2D(ctx, ann, vw, vh, { selected = false, l
         ctx.lineWidth = 1.4;
         ctx.stroke();
       }
+      ctx.restore();
+      return;
+    }
+
+    if (isVar) {
+      const dense = getVariableRenderPts(ann, vw, vh, lowEnd);
+      const drawCapsules = (extraR) => {
+        if (dense.length === 1) {
+          const r = computePressureWidth(sw, dense[0].p, sens) * 0.5 + extraR;
+          ctx.beginPath();
+          ctx.arc(dense[0].x, dense[0].y, r, 0, Math.PI * 2);
+          ctx.fill();
+          return;
+        }
+        let prev = dense[0];
+        let prevR = computePressureWidth(sw, prev.p, sens) * 0.5 + extraR;
+        for (let i = 1; i < dense.length; i++) {
+          const cur = dense[i];
+          const curR = computePressureWidth(sw, cur.p, sens) * 0.5 + extraR;
+          drawCapsuleCanvas2D(ctx, prev.x, prev.y, prevR, cur.x, cur.y, curR);
+          prev = cur;
+          prevR = curR;
+        }
+      };
+
+      if (selected) {
+        ctx.globalAlpha = 0.35;
+        ctx.fillStyle = '#1473e6';
+        drawCapsules(2.2);
+      }
+      ctx.globalAlpha = op;
+      ctx.fillStyle = col;
+      drawCapsules(0);
       ctx.restore();
       return;
     }
@@ -1200,15 +1436,24 @@ function subtractCircleFromPolyline(pts, center, r) {
       continue;
     }
     const [t0, t1] = hit;
+    const interpCut = (t) => {
+      const pt = { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+      if (typeof a.p === 'number' || typeof b.p === 'number') {
+        const pa = typeof a.p === 'number' ? a.p : 0.5;
+        const pb = typeof b.p === 'number' ? b.p : 0.5;
+        pt.p = pa + (pb - pa) * t;
+      }
+      return pt;
+    };
     if (t0 > 1e-6) {
       pushPt(a);
-      pushPt({ x: a.x + (b.x - a.x) * t0, y: a.y + (b.y - a.y) * t0 });
+      pushPt(interpCut(t0));
       flush();
     } else {
       flush();
     }
     if (t1 < 1 - 1e-6) {
-      pushPt({ x: a.x + (b.x - a.x) * t1, y: a.y + (b.y - a.y) * t1 });
+      pushPt(interpCut(t1));
       pushPt(b);
     }
   }
@@ -1400,7 +1645,10 @@ function getFlattenedStrokePts(ann, vw, vh, maxSegPt) {
     // Analytically exact line-circle intersection needs zero straight-segment subdivision
     const out = new Array(ann.points.length);
     for (let i = 0; i < ann.points.length; i++) {
-      out[i] = { x: ann.points[i].x * vw, y: ann.points[i].y * vh };
+      const src = ann.points[i];
+      out[i] = typeof src.p === 'number'
+        ? { x: src.x * vw, y: src.y * vh, p: src.p }
+        : { x: src.x * vw, y: src.y * vh };
     }
     return out;
   }
@@ -1486,7 +1734,8 @@ export function eraseStrokes(
     // 1) Freehand Pen & Vector Highlighter strokes
     if (ann.type === 'draw' && Array.isArray(ann.points) && ann.points.length > 0) {
       const sw = Number(ann.strokeWidth) || 2.5;
-      const hitR = rBase + sw * 0.45;
+      const effSw = ann.variableWidth ? computePressureWidth(sw, 1, ann.pressureSensitivity ?? 50) : sw;
+      const hitR = rBase + effSw * 0.45;
       const cb = getCachedBounds(ann, vw, vh);
       if (cb) {
         if (

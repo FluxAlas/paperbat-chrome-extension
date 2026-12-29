@@ -448,6 +448,76 @@ html, body {
   accent-color: var(--blue);
   cursor: pointer;
 }
+.subbar-range:disabled { opacity: 0.4; cursor: default; }
+
+.pressure-slider-box {
+  position: relative;
+  width: 122px;
+  height: 28px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  flex-shrink: 0;
+  direction: ltr;
+}
+.pressure-slider-box.disabled {
+  opacity: 0.42;
+  pointer-events: none;
+}
+.pressure-range {
+  width: 100%;
+  margin-top: -6px;
+}
+.pressure-spots {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 1px;
+  height: 10px;
+}
+.pressure-spot {
+  position: absolute;
+  top: 1px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-panel-elevated);
+  transform: translateX(-50%);
+  cursor: pointer;
+  padding: 0;
+}
+.pressure-spot:hover {
+  border-color: var(--blue);
+  background: var(--blue-soft);
+  transform: translateX(-50%) scale(1.25);
+}
+.pressure-spot.recommended {
+  border-color: var(--amber);
+}
+.pressure-spot.active {
+  background: var(--blue);
+  border-color: #ffffff;
+  box-shadow: 0 0 0 1.5px var(--blue);
+}
+.pressure-spot.recommended.active {
+  background: var(--amber);
+  box-shadow: 0 0 0 1.5px var(--amber);
+}
+.pressure-spot.spot-25 { left: calc(7px + (100% - 14px) * 0.1667); }
+.pressure-spot.spot-50 { left: calc(7px + (100% - 14px) * 0.4444); }
+.pressure-spot.spot-72 { left: calc(7px + (100% - 14px) * 0.6889); }
+.pressure-spot.spot-92 { left: calc(7px + (100% - 14px) * 0.9111); }
+
+.pressure-hint {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+  max-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 .range-val {
   min-width: 38px;

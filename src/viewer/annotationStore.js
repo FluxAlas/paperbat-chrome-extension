@@ -13,7 +13,7 @@ function cloneAnnotationShallow(ann) {
   if (!ann || typeof ann !== 'object') return ann;
   const copy = { ...ann };
   if (Array.isArray(ann.points)) {
-    copy.points = ann.points.map((p) => ({ x: p.x, y: p.y }));
+    copy.points = ann.points.map((p) => (typeof p.p === 'number' ? { x: p.x, y: p.y, p: p.p } : { x: p.x, y: p.y }));
   }
   if (Array.isArray(ann.rects)) {
     copy.rects = ann.rects.map((r) => ({ x: r.x, y: r.y, w: r.w, h: r.h }));

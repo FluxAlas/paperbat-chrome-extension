@@ -51,6 +51,8 @@ class AlasPdfViewerApp {
     this.lowEndMode = false;
     this.stabilizerEnabled = true;
     this.stabilizerStrength = 'very_low';
+    this.pressureEnabled = true;
+    this.pressureSensitivity = 50;
     this.strokeWidth = 2.5;
     this.drawColor = '#1473e6';
     this.highlightColor = '#fde047';
@@ -159,6 +161,8 @@ class AlasPdfViewerApp {
       stabilizerEnabled: true,
       stabilizerStrength: 'very_low',
       stabilizerPrefVersion: 0,
+      pressureEnabled: true,
+      pressureSensitivity: 50,
       strokeWidth: 2.5,
       drawColor: '#1473e6',
       highlightColor: '#fde047',
@@ -183,6 +187,8 @@ class AlasPdfViewerApp {
       this.stabilizerStrength = stored.stabilizerStrength || 'very_low';
     }
     this.strokeWidth = Math.max(0.4, Math.min(14, Number(stored.strokeWidth) || 2.5));
+    this.pressureEnabled = stored.pressureEnabled !== false;
+    this.pressureSensitivity = Math.max(10, Math.min(100, Number(stored.pressureSensitivity) || 50));
     this.drawColor = stored.drawColor || '#1473e6';
     this.highlightColor = stored.highlightColor || '#fde047';
     this.highlightOpacity = Math.max(0.1, Math.min(0.85, Number(stored.highlightOpacity) || 0.35));
@@ -196,6 +202,7 @@ class AlasPdfViewerApp {
     this.overlay.setHighlightOpacity(this.highlightOpacity);
     this.overlay.setHighlightWidth(this.highlightWidth);
     this.overlay.setStabilizer(this.stabilizerEnabled, this.stabilizerStrength);
+    this.overlay.setPressure(this.pressureEnabled, this.pressureSensitivity);
     this.overlay.setEraserMode(this.eraserMode);
     this.overlay.setEraserRadius(this.eraserSize);
 
@@ -343,6 +350,14 @@ class AlasPdfViewerApp {
     document.getElementById('opt-stab-med').textContent = tr.ink.stabMed;
     document.getElementById('opt-stab-high').textContent = tr.ink.stabHigh;
     document.getElementById('opt-stab-vhigh').textContent = tr.ink.stabVeryHigh;
+    document.getElementById('lbl-pressure').textContent = tr.ink.pressure;
+    document.getElementById('btn-pressure-toggle').title = tr.ink.pressureTip;
+    document.getElementById('lbl-pressure-state').textContent = this.pressureEnabled ? tr.ink.stabOn : tr.ink.stabOff;
+    document.getElementById('btn-pres-25').title = tr.ink.presSubtleTip;
+    document.getElementById('btn-pres-50').title = tr.ink.presNaturalTip;
+    document.getElementById('btn-pres-72').title = tr.ink.presFountainTip;
+    document.getElementById('btn-pres-92').title = tr.ink.presCalligraphyTip;
+    this._syncPressureHint();
     document.getElementById('lbl-hl-colors').textContent = tr.ink.hlColors;
     document.getElementById('lbl-hl-opacity').textContent = tr.ink.hlOpacity;
     document.getElementById('lbl-hl-width').textContent = tr.ink.hlWidth;
@@ -682,6 +697,24 @@ class AlasPdfViewerApp {
     stabSel.value = this.stabilizerStrength;
     stabSel.disabled = !this.stabilizerEnabled;
 
+    // Sync Pen Pressure Sensitivity toggle, slider, and recommended sweet-spot dots
+    const presBtn = document.getElementById('btn-pressure-toggle');
+    presBtn.classList.toggle('active', this.pressureEnabled);
+    presBtn.setAttribute('aria-pressed', String(this.pressureEnabled));
+    document.getElementById('lbl-pressure-state').textContent = this.pressureEnabled ? tr.ink.stabOn : tr.ink.stabOff;
+    const presSlider = document.getElementById('pressure-sensitivity-slider');
+    presSlider.value = String(this.pressureSensitivity);
+    presSlider.disabled = !this.pressureEnabled;
+    document.getElementById('pressure-slider-box').classList.toggle('disabled', !this.pressureEnabled);
+    document.getElementById('pressure-sensitivity-val').textContent = `${Math.round(this.pressureSensitivity)}%`;
+    document.querySelectorAll('#pressure-spots .pressure-spot').forEach((dot) => {
+      const targetVal = Number(dot.dataset.pressureVal);
+      const isMatch = Math.abs(this.pressureSensitivity - targetVal) <= 2;
+      dot.classList.toggle('active', isMatch);
+      dot.setAttribute('aria-pressed', String(isMatch));
+    });
+    this._syncPressureHint();
+
     // Sync fine-grained pen width slider & dropdown
     document.getElementById('draw-width-slider').value = String(this.strokeWidth);
     document.getElementById('draw-width-val').textContent = `${this.strokeWidth.toFixed(1)}pt`;
@@ -739,6 +772,22 @@ class AlasPdfViewerApp {
     document.querySelectorAll('#ink-swatches .ink-swatch').forEach((sw) => {
       sw.classList.toggle('active', sw.dataset.inkColor.toLowerCase() === this.drawColor.toLowerCase());
     });
+  }
+
+  _syncPressureHint() {
+    const el = document.getElementById('pressure-preset-hint');
+    if (!el) return;
+    const tr = getStrings(this.lang).ink;
+    if (!this.pressureEnabled) {
+      el.textContent = tr.stabOff;
+      return;
+    }
+    const v = this.pressureSensitivity;
+    if (Math.abs(v - 25) <= 2) el.textContent = tr.presSubtle;
+    else if (Math.abs(v - 50) <= 2) el.textContent = tr.presNatural;
+    else if (Math.abs(v - 72) <= 2) el.textContent = tr.presFountain;
+    else if (Math.abs(v - 92) <= 2) el.textContent = tr.presCalligraphy;
+    else el.textContent = tr.presCustom;
   }
 
   _bindUI() {
@@ -976,6 +1025,34 @@ class AlasPdfViewerApp {
       await chrome.storage.local.set({
         stabilizerStrength: this.stabilizerStrength,
         stabilizerPrefVersion: STAB_PREF_VERSION,
+      });
+    });
+
+    document.getElementById('btn-pressure-toggle').addEventListener('click', async () => {
+      this.pressureEnabled = !this.pressureEnabled;
+      this.overlay.setPressure(this.pressureEnabled, this.pressureSensitivity);
+      await chrome.storage.local.set({ pressureEnabled: this.pressureEnabled });
+      this._syncInkControls();
+    });
+
+    document.getElementById('pressure-sensitivity-slider').addEventListener('input', (e) => {
+      this.pressureSensitivity = Math.max(10, Math.min(100, Number(e.target.value) || 50));
+      this.overlay.setPressure(this.pressureEnabled, this.pressureSensitivity);
+      this._syncInkControls();
+    });
+    document.getElementById('pressure-sensitivity-slider').addEventListener('change', async () => {
+      await chrome.storage.local.set({ pressureSensitivity: this.pressureSensitivity });
+    });
+
+    document.querySelectorAll('#pressure-spots .pressure-spot').forEach((dot) => {
+      dot.addEventListener('click', async () => {
+        const val = Number(dot.dataset.pressureVal);
+        if (!Number.isFinite(val)) return;
+        this.pressureEnabled = true;
+        this.pressureSensitivity = val;
+        this.overlay.setPressure(true, val);
+        await chrome.storage.local.set({ pressureEnabled: true, pressureSensitivity: val });
+        this._syncInkControls();
       });
     });
 
@@ -1443,6 +1520,7 @@ class AlasPdfViewerApp {
       { label: tr.ink.cmdEraserPartial, kbd: 'E', run: () => { this.eraserMode = 'partial'; this.overlay.setEraserMode('partial'); this.overlay.setTool('eraser'); this._syncToolButtons('eraser'); this._syncInkControls(); } },
       { label: tr.ink.cmdEraserStroke, kbd: 'E', run: () => { this.eraserMode = 'stroke'; this.overlay.setEraserMode('stroke'); this.overlay.setTool('eraser'); this._syncToolButtons('eraser'); this._syncInkControls(); } },
       { label: tr.ink.cmdToggleStabilizer, kbd: '', run: () => document.getElementById('btn-stabilizer-toggle').click() },
+      { label: tr.ink.cmdTogglePressure, kbd: '', run: () => document.getElementById('btn-pressure-toggle').click() },
       { label: tr.ink.cmdToggleLowEnd, kbd: '', run: () => document.getElementById('btn-low-end').click() },
       { label: tr.tools.signature, kbd: '', run: () => this.signatureModal.open() },
       { label: tr.tools.find, kbd: 'Ctrl+F', run: () => document.getElementById('btn-find').click() },
