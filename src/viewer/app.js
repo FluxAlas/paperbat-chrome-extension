@@ -1,5 +1,4 @@
 import { t as getStrings } from '../i18n/strings.js';
-import { NativeBridge, base64ToBytes } from '../native/bridge.js';
 import { AnnotationStore } from './annotationStore.js';
 import { VirtualPageManager } from './virtualRenderer.js';
 import { EditorOverlayManager } from './editorOverlay.js';
@@ -7,6 +6,18 @@ import { savePdf } from './pdfSaver.js';
 import { OrganizeView } from './organizeView.js';
 import { SignatureModal } from './signatureModal.js';
 import { FindController } from './findController.js';
+import {
+  buildDocxBytes,
+  buildMarkdownBytes,
+  buildHtmlBytes,
+  buildPlainTextBytes,
+  applyWatermarkPdf,
+  applyBatesPdf,
+  sanitizePdfBytes,
+  compressPdfBytes,
+  runPreflightAudit,
+  generateExtractiveSummary,
+} from './localProTools.js';
 
 const STAMP_PRESETS = [
   { text: 'APPROVED', color: '#16a34a' },
@@ -17,21 +28,28 @@ const STAMP_PRESETS = [
   { text: 'پیش‌نویس', color: '#d97706' },
 ];
 
-class PaperbatViewerApp {
+const STAB_PREF_VERSION = 2;
+
+function base64ToBytes(b64) {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+class AlasPdfViewerApp {
   constructor() {
     this.lang = 'fa';
     this.theme = 'dark';
     this.paperInvert = false;
     this.stabilizerEnabled = true;
-    this.stabilizerStrength = 'medium';
+    this.stabilizerStrength = 'very_low';
     this.eraserMode = 'partial';
     this.eraserSize = 16;
     this.sourceUrl = '';
     this.fileName = 'document.pdf';
     this.rawBytes = null;
-    this.nativeStatus = null;
 
-    this.bridge = new NativeBridge();
     this.store = new AnnotationStore();
     this.scrollContainer = document.getElementById('pdf-scroll-container');
     this.pagesContainer = document.getElementById('pdf-pages');
@@ -82,7 +100,6 @@ class PaperbatViewerApp {
     });
 
     this.signatureModal = new SignatureModal({
-      nativeBridge: this.bridge,
       getLabels: () => getStrings(this.lang),
       onPick: (dataUrl, aspect) => {
         this.overlay.setPendingImage(dataUrl, aspect, true);
@@ -95,6 +112,7 @@ class PaperbatViewerApp {
       document.getElementById('btn-undo').disabled = !this.store.canUndo();
       document.getElementById('btn-redo').disabled = !this.store.canRedo();
       if (reason === 'undo' || reason === 'redo') {
+        this.overlay.clearSelection();
         this.overlay.clearSlots();
         this.renderer.rebuildSlots();
         this._renderThumbnails();
@@ -109,7 +127,8 @@ class PaperbatViewerApp {
       lang: 'fa',
       paperInvert: false,
       stabilizerEnabled: true,
-      stabilizerStrength: 'medium',
+      stabilizerStrength: 'very_low',
+      stabilizerPrefVersion: 0,
       eraserMode: 'partial',
       eraserSize: 16,
     });
@@ -117,7 +136,16 @@ class PaperbatViewerApp {
     this.lang = stored.lang || 'fa';
     this.paperInvert = Boolean(stored.paperInvert);
     this.stabilizerEnabled = stored.stabilizerEnabled !== false;
-    this.stabilizerStrength = stored.stabilizerStrength || 'medium';
+    // Upgrade legacy default ('medium') once to new 'very_low' default so Persian handwriting teeth stay crisp
+    if (stored.stabilizerPrefVersion < STAB_PREF_VERSION) {
+      this.stabilizerStrength = 'very_low';
+      await chrome.storage.local.set({
+        stabilizerStrength: 'very_low',
+        stabilizerPrefVersion: STAB_PREF_VERSION,
+      });
+    } else {
+      this.stabilizerStrength = stored.stabilizerStrength || 'very_low';
+    }
     this.eraserMode = stored.eraserMode === 'stroke' ? 'stroke' : 'partial';
     this.eraserSize = Number(stored.eraserSize) || 16;
 
@@ -130,7 +158,6 @@ class PaperbatViewerApp {
     this._bindUI();
     this._bindShortcuts();
     this._bindDragDropAndPaste();
-    this._checkNativeHost();
 
     if (chrome.storage?.onChanged) {
       chrome.storage.onChanged.addListener((changes, area) => {
@@ -162,24 +189,6 @@ class PaperbatViewerApp {
     }
   }
 
-  async _checkNativeHost() {
-    const pill = document.getElementById('native-pill');
-    const note = document.getElementById('pro-offline-note');
-    const tr = getStrings(this.lang);
-    const status = await this.bridge.ping();
-    this.nativeStatus = status;
-    if (status?.ok && status.cliAvailable) {
-      pill.textContent = tr.nativeConnected;
-      pill.className = 'host-pill ok';
-      note.classList.add('hidden');
-    } else {
-      pill.textContent = tr.nativeOffline;
-      pill.className = 'host-pill offline';
-      note.textContent = tr.proNeedHost;
-      note.classList.remove('hidden');
-    }
-  }
-
   _applyThemeAndLang() {
     const tr = getStrings(this.lang);
     const tips = tr.tooltips;
@@ -198,10 +207,10 @@ class PaperbatViewerApp {
     });
     document.getElementById('lang-switch').setAttribute('aria-label', tr.langSwitchAria);
 
+    document.getElementById('standalone-pill').textContent = tr.standaloneBadge;
     document.getElementById('btn-fit-width').textContent = tr.fitWidth;
     document.getElementById('btn-fit-page').textContent = tr.fitPage;
     document.getElementById('btn-save').textContent = tr.save;
-    document.getElementById('btn-desktop').textContent = tr.openDesktop;
     document.getElementById('dirty-dot').title = tr.unsaved;
     document.getElementById('btn-err-pick').textContent = tr.openFile;
     document.getElementById('btn-err-bypass').textContent = tr.bypassChrome;
@@ -227,13 +236,7 @@ class PaperbatViewerApp {
     document.getElementById('btn-pro-docx').textContent = tr.proExportDocx;
     document.getElementById('btn-pro-md').textContent = tr.proExportMd;
     document.getElementById('btn-pro-html').textContent = tr.proExportHtml;
-    document.getElementById('lbl-pro-ocr').textContent = tr.proOcr;
-    document.getElementById('pro-ocr-lang').placeholder = tr.proOcrLangPlaceholder;
-    document.getElementById('btn-pro-ocr').textContent = tr.proOcrRun;
-    document.getElementById('lbl-pro-protect').textContent = tr.proProtect;
-    document.getElementById('pro-protect-pass').placeholder = tr.proProtectPlaceholder;
-    document.getElementById('btn-pro-protect').textContent = tr.proProtectRun;
-    document.getElementById('btn-pro-unlock').textContent = tr.proUnlockRun;
+    document.getElementById('btn-pro-txt').textContent = tr.proExportTxt;
     document.getElementById('lbl-pro-wm').textContent = tr.proWatermark;
     document.getElementById('pro-wm-text').placeholder = tr.proWatermarkText;
     document.getElementById('btn-pro-wm').textContent = tr.proWatermarkRun;
@@ -243,7 +246,7 @@ class PaperbatViewerApp {
     document.getElementById('pro-bates-footer').placeholder = tr.proBatesFooter;
     document.getElementById('lbl-bates-pn').textContent = tr.proBatesPageNums;
     document.getElementById('btn-pro-bates').textContent = tr.proBatesRun;
-    document.getElementById('lbl-pro-sanitize').textContent = tr.proSummary;
+    document.getElementById('lbl-pro-sanitize').textContent = tr.proSanitize;
     document.getElementById('btn-pro-sanitize').textContent = tr.proSanitizeRun;
     document.getElementById('btn-pro-summary').textContent = tr.proSummaryRun;
     document.getElementById('lbl-prop-title').textContent = tr.propsTitle;
@@ -261,14 +264,16 @@ class PaperbatViewerApp {
     document.getElementById('stamp-apply').textContent = tr.stampApply;
     document.getElementById('cmd-input').placeholder = tr.cmdPlaceholder;
 
-    // Ink stabilizer & dual-mode eraser labels
+    // 5-level Pen Stabilizer & Dual-mode Eraser labels
     document.getElementById('lbl-ink-colors').textContent = tr.ink.inkColors;
     document.getElementById('lbl-stabilizer').textContent = tr.ink.stabilizer;
     document.getElementById('btn-stabilizer-toggle').title = tr.ink.stabilizerTip;
     document.getElementById('lbl-stabilizer-state').textContent = this.stabilizerEnabled ? tr.ink.stabOn : tr.ink.stabOff;
+    document.getElementById('opt-stab-vlow').textContent = tr.ink.stabVeryLow;
     document.getElementById('opt-stab-low').textContent = tr.ink.stabLow;
     document.getElementById('opt-stab-med').textContent = tr.ink.stabMed;
-    document.getElementById('opt-stab-strong').textContent = tr.ink.stabStrong;
+    document.getElementById('opt-stab-high').textContent = tr.ink.stabHigh;
+    document.getElementById('opt-stab-vhigh').textContent = tr.ink.stabVeryHigh;
     document.getElementById('lbl-eraser-mode').textContent = tr.ink.eraserMode;
     document.getElementById('btn-eraser-partial').textContent = tr.ink.eraserPartial;
     document.getElementById('btn-eraser-partial').title = tr.ink.eraserPartialTip;
@@ -276,7 +281,7 @@ class PaperbatViewerApp {
     document.getElementById('btn-eraser-stroke').title = tr.ink.eraserStrokeTip;
     document.getElementById('lbl-eraser-size').textContent = tr.ink.eraserSize;
 
-    // Localize icon tooltips
+    // Tooltips
     const titleMap = {
       'btn-toggle-left': tips.toggleLeft,
       'btn-toggle-right': tips.toggleRight,
@@ -324,13 +329,6 @@ class PaperbatViewerApp {
     this.overlay.updateLabels();
     this._renderCommentsPanel();
     if (this.store.pages.length) this._populateProperties();
-
-    if (this.nativeStatus) {
-      const pill = document.getElementById('native-pill');
-      const note = document.getElementById('pro-offline-note');
-      pill.textContent = this.nativeStatus.ok && this.nativeStatus.cliAvailable ? tr.nativeConnected : tr.nativeOffline;
-      note.textContent = tr.proNeedHost;
-    }
   }
 
   async _loadFromUrl(url) {
@@ -343,7 +341,6 @@ class PaperbatViewerApp {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         bytes = new Uint8Array(await res.arrayBuffer());
       } catch {
-        // Fallback via background service worker (has host_permissions for cross-origin URLs)
         const resp = await chrome.runtime.sendMessage({ type: 'FETCH_PDF', url });
         if (!resp?.ok) throw new Error(resp?.error || 'Could not fetch PDF');
         bytes = base64ToBytes(resp.dataBase64);
@@ -363,9 +360,10 @@ class PaperbatViewerApp {
     this.rawBytes = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
     this.fileName = name;
     document.getElementById('file-name').textContent = name;
-    document.title = `${name} — Paperbat Studio`;
+    document.title = `${name} — AlasPDF`;
 
     try {
+      this.overlay.clearSelection();
       this.overlay.clearSlots();
       await this.renderer.openBuffer(this.rawBytes, {
         password,
@@ -379,7 +377,6 @@ class PaperbatViewerApp {
       this.scrollContainer.classList.remove('hidden');
       this.finder.clearCache();
 
-      // Default to comfortable Fit Width on initial load
       const fit = Math.min(1.35, this.renderer.computeFitWidthScale());
       this.renderer.setScale(fit, true);
       this._updateZoomLabel();
@@ -549,7 +546,6 @@ class PaperbatViewerApp {
       this._updateZoomLabel();
     });
 
-    // Smooth Ctrl+Wheel zoom (10% discrete steps like Paperbat Studio)
     this.scrollContainer.addEventListener('wheel', (e) => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
@@ -581,7 +577,6 @@ class PaperbatViewerApp {
     });
     document.getElementById('btn-save').addEventListener('click', () => this._saveAndDownload());
     document.getElementById('btn-print').addEventListener('click', () => window.print());
-    document.getElementById('btn-desktop').addEventListener('click', () => this._openInDesktop());
     document.getElementById('btn-cmd-palette').addEventListener('click', () => this._openCommandPalette());
 
     const bypass = async () => {
@@ -628,7 +623,10 @@ class PaperbatViewerApp {
     document.getElementById('stabilizer-strength').addEventListener('change', async (e) => {
       this.stabilizerStrength = e.target.value;
       this.overlay.setStabilizer(this.stabilizerEnabled, this.stabilizerStrength);
-      await chrome.storage.local.set({ stabilizerStrength: this.stabilizerStrength });
+      await chrome.storage.local.set({
+        stabilizerStrength: this.stabilizerStrength,
+        stabilizerPrefVersion: STAB_PREF_VERSION,
+      });
     });
 
     document.querySelectorAll('#eraser-mode-switch .mode-opt').forEach((btn) => {
@@ -710,12 +708,11 @@ class PaperbatViewerApp {
       this.toast(getStrings(this.lang).toasts.propsSaved, 'ok');
     });
 
-    // Paperbat Pro Tools (Native CLI)
-    this._bindProTools();
+    this._bindStandaloneProTools();
   }
 
-  _bindProTools() {
-    const runNative = async (fn) => {
+  _bindStandaloneProTools() {
+    const runTool = async (fn) => {
       const bytes = await this._getWorkingPdfBytes();
       if (!bytes) return;
       this._setLoading(true);
@@ -729,9 +726,14 @@ class PaperbatViewerApp {
     };
 
     document.getElementById('btn-pro-compress').addEventListener('click', () =>
-      runNative(async (bytes) => {
+      runTool(async (bytes) => {
         const preset = document.getElementById('pro-compress-preset').value;
-        const res = await this.bridge.compress(bytes, preset);
+        const res = await compressPdfBytes(bytes, {
+          preset,
+          renderPageToJpeg: preset === 'light'
+            ? null
+            : (idx, dpi, q) => this.renderer.renderPageToJpegBytes(idx, dpi, q),
+        });
         const pct = res.originalSize > 0
           ? Math.round((1 - res.newSize / res.originalSize) * 100)
           : 0;
@@ -741,80 +743,54 @@ class PaperbatViewerApp {
     );
 
     document.getElementById('btn-pro-docx').addEventListener('click', () =>
-      runNative(async (bytes) => {
-        const res = await this.bridge.exportDocx(bytes);
-        this._triggerDownload(res.bytes, replaceExt(this.fileName, '.docx'), res.mimeType);
+      runTool(async () => {
+        const texts = await this.renderer.extractAllPageTexts();
+        const out = buildDocxBytes(texts, this.store.metadata.title || this.fileName);
+        this._triggerDownload(out, replaceExt(this.fileName, '.docx'), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
         this.toast(getStrings(this.lang).toasts.exportedDocx, 'ok');
       })
     );
 
     document.getElementById('btn-pro-md').addEventListener('click', () =>
-      runNative(async (bytes) => {
-        const res = await this.bridge.exportMd(bytes);
-        this._triggerDownload(res.bytes, replaceExt(this.fileName, '.md'), res.mimeType);
+      runTool(async () => {
+        const texts = await this.renderer.extractAllPageTexts();
+        const out = buildMarkdownBytes(texts, this.store.metadata.title || this.fileName);
+        this._triggerDownload(out, replaceExt(this.fileName, '.md'), 'text/markdown');
         this.toast(getStrings(this.lang).toasts.exportedMd, 'ok');
       })
     );
 
     document.getElementById('btn-pro-html').addEventListener('click', () =>
-      runNative(async (bytes) => {
-        const res = await this.bridge.exportHtml(bytes);
-        this._triggerDownload(res.bytes, replaceExt(this.fileName, '.html'), res.mimeType);
+      runTool(async () => {
+        const texts = await this.renderer.extractAllPageTexts();
+        const out = buildHtmlBytes(texts, this.store.metadata.title || this.fileName);
+        this._triggerDownload(out, replaceExt(this.fileName, '.html'), 'text/html');
         this.toast(getStrings(this.lang).toasts.exportedHtml, 'ok');
       })
     );
 
-    document.getElementById('btn-pro-ocr').addEventListener('click', () =>
-      runNative(async (bytes) => {
-        const lang = document.getElementById('pro-ocr-lang').value.trim() || 'auto';
-        const dpi = Number(document.getElementById('pro-ocr-dpi').value) || 220;
-        const res = await this.bridge.ocr(bytes, { lang, dpi });
-        await this.loadBytes(res.bytes, this.fileName);
-        this.toast(getStrings(this.lang).toasts.ocrDone, 'ok');
-      })
-    );
-
-    document.getElementById('btn-pro-protect').addEventListener('click', () =>
-      runNative(async (bytes) => {
-        const pw = document.getElementById('pro-protect-pass').value;
-        if (!pw) {
-          this.toast(getStrings(this.lang).toasts.enterPassword, 'err');
-          return;
-        }
-        const locked = await this.bridge.protect(bytes, pw);
-        this._triggerDownload(locked, `protected-${this.fileName}`, 'application/pdf');
-        document.getElementById('pro-protect-pass').value = '';
-        this.toast(getStrings(this.lang).toasts.protected, 'ok');
-      })
-    );
-
-    document.getElementById('btn-pro-unlock').addEventListener('click', () =>
-      runNative(async (bytes) => {
-        const pw = document.getElementById('pro-protect-pass').value;
-        if (!pw) {
-          this.toast(getStrings(this.lang).toasts.enterPassword, 'err');
-          return;
-        }
-        const unlocked = await this.bridge.unlock(bytes, pw);
-        await this.loadBytes(unlocked, this.fileName);
-        document.getElementById('pro-protect-pass').value = '';
-        this.toast(getStrings(this.lang).toasts.unlocked, 'ok');
+    document.getElementById('btn-pro-txt').addEventListener('click', () =>
+      runTool(async () => {
+        const texts = await this.renderer.extractAllPageTexts();
+        const out = buildPlainTextBytes(texts);
+        this._triggerDownload(out, replaceExt(this.fileName, '.txt'), 'text/plain');
+        this.toast(getStrings(this.lang).toasts.exportedTxt, 'ok');
       })
     );
 
     document.getElementById('btn-pro-wm').addEventListener('click', () =>
-      runNative(async (bytes) => {
+      runTool(async (bytes) => {
         const text = document.getElementById('pro-wm-text').value.trim();
         if (!text) return;
-        const out = await this.bridge.watermark(bytes, { text });
+        const out = await applyWatermarkPdf(bytes, { text });
         await this.loadBytes(out, this.fileName);
         this.toast(getStrings(this.lang).toasts.watermarkDone, 'ok');
       })
     );
 
     document.getElementById('btn-pro-bates').addEventListener('click', () =>
-      runNative(async (bytes) => {
-        const out = await this.bridge.bates(bytes, {
+      runTool(async (bytes) => {
+        const out = await applyBatesPdf(bytes, {
           prefix: document.getElementById('pro-bates-prefix').value.trim(),
           header: document.getElementById('pro-bates-header').value.trim(),
           footer: document.getElementById('pro-bates-footer').value.trim(),
@@ -826,63 +802,39 @@ class PaperbatViewerApp {
     );
 
     document.getElementById('btn-pro-sanitize').addEventListener('click', () =>
-      runNative(async (bytes) => {
-        const res = await this.bridge.sanitize(bytes);
+      runTool(async (bytes) => {
+        const res = await sanitizePdfBytes(bytes);
         await this.loadBytes(res.bytes, this.fileName);
         this.toast(getStrings(this.lang).toasts.sanitized, 'ok');
       })
     );
 
     document.getElementById('btn-pro-summary').addEventListener('click', () =>
-      runNative(async (bytes) => {
-        const data = await this.bridge.summary(bytes, 5);
+      runTool(async () => {
+        const texts = await this.renderer.extractAllPageTexts();
+        const summary = generateExtractiveSummary(texts, 5);
         const box = document.getElementById('summary-output');
-        if (typeof data === 'string') {
-          box.textContent = data;
-        } else if (data?.key_points || data?.points) {
-          const pts = data.key_points || data.points;
-          box.textContent = [
-            data.word_count ? getStrings(this.lang).proSummaryWords(data.word_count) : '',
-            ...pts.map((p, i) => `${i + 1}. ${p}`),
-          ].filter(Boolean).join('\n\n');
-        } else {
-          box.textContent = JSON.stringify(data, null, 2);
-        }
+        box.textContent = [
+          getStrings(this.lang).proSummaryWords(summary.wordCount, summary.readingMinutes),
+          ...summary.points.map((p, i) => `${i + 1}. ${p}`),
+        ].join('\n\n');
       })
     );
 
     document.getElementById('btn-run-preflight').addEventListener('click', () =>
-      runNative(async (bytes) => {
-        const report = await this.bridge.preflight(bytes);
+      runTool(async (bytes) => {
+        const report = await runPreflightAudit(bytes);
         const box = document.getElementById('preflight-output');
         box.textContent = '';
-        if (typeof report?.score === 'number') {
-          const scoreEl = document.createElement('div');
-          scoreEl.className = 'score-pill';
-          scoreEl.textContent = `${report.score} / 100`;
-          box.appendChild(scoreEl);
-        }
+        const scoreEl = document.createElement('div');
+        scoreEl.className = 'score-pill';
+        scoreEl.textContent = `${report.score} / 100`;
+        box.appendChild(scoreEl);
         const pre = document.createElement('div');
-        const issues = report?.issues || report?.findings || [];
-        if (Array.isArray(issues) && issues.length) {
-          pre.textContent = issues.map((it) => `• [${it.severity || 'info'}] ${it.message || it.title || JSON.stringify(it)}`).join('\n');
-        } else {
-          pre.textContent = JSON.stringify(report, null, 2);
-        }
+        pre.textContent = report.issues.map((it) => `• [${it.severity}] ${it.message}`).join('\n');
         box.appendChild(pre);
       })
     );
-  }
-
-  async _openInDesktop() {
-    const bytes = await this._getWorkingPdfBytes();
-    if (!bytes) return;
-    try {
-      await this.bridge.openDesktop(bytes, this.fileName);
-      this.toast(getStrings(this.lang).toasts.desktopLaunched, 'ok');
-    } catch (err) {
-      this.toast(err.message, 'err');
-    }
   }
 
   _rotateCurrent(delta) {
@@ -919,6 +871,11 @@ class PaperbatViewerApp {
         document.getElementById('btn-find').click();
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd' && !inInput && this.overlay.hasSelection()) {
+        e.preventDefault();
+        this.overlay.duplicateSelected();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !inInput) {
         e.preventDefault();
         if (e.shiftKey) this.store.redo();
@@ -951,8 +908,28 @@ class PaperbatViewerApp {
 
       if (inInput) return;
 
+      // Arrow keys nudge selected ink/objects cleanly
+      if (this.overlay.hasSelection() && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+        e.preventDefault();
+        const step = e.shiftKey ? 12 : 3;
+        const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+        const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+        this.overlay.nudgeSelected(dx, dy);
+        return;
+      }
+
       const k = e.key.toLowerCase();
-      const map = { v: 'select', h: 'hand', u: 'highlight', t: 'text', s: 'note', d: 'draw', e: 'eraser', r: 'redact' };
+      const map = {
+        v: 'select',
+        g: 'select-region',
+        h: 'hand',
+        u: 'highlight',
+        t: 'text',
+        s: 'note',
+        d: 'draw',
+        e: 'eraser',
+        r: 'redact',
+      };
       if (map[k]) {
         this.overlay.setTool(map[k]);
         this._syncToolButtons(map[k]);
@@ -1084,16 +1061,16 @@ class PaperbatViewerApp {
       { label: tr.openFile, kbd: 'Ctrl+O', run: () => document.getElementById('file-open-input').click() },
       { label: tr.save, kbd: 'Ctrl+S', run: () => this._saveAndDownload() },
       { label: tr.tools.organize, kbd: '', run: () => this.organizeView.open() },
+      { label: tr.ink.cmdSelectRegion, kbd: 'G', run: () => { this.overlay.setTool('select-region'); this._syncToolButtons('select-region'); } },
       { label: tr.tools.draw, kbd: 'D', run: () => { this.overlay.setTool('draw'); this._syncToolButtons('draw'); } },
       { label: tr.ink.cmdEraserPartial, kbd: 'E', run: () => { this.eraserMode = 'partial'; this.overlay.setEraserMode('partial'); this.overlay.setTool('eraser'); this._syncToolButtons('eraser'); this._syncInkControls(); } },
       { label: tr.ink.cmdEraserStroke, kbd: 'E', run: () => { this.eraserMode = 'stroke'; this.overlay.setEraserMode('stroke'); this.overlay.setTool('eraser'); this._syncToolButtons('eraser'); this._syncInkControls(); } },
       { label: tr.ink.cmdToggleStabilizer, kbd: '', run: () => document.getElementById('btn-stabilizer-toggle').click() },
       { label: tr.tools.signature, kbd: '', run: () => this.signatureModal.open() },
       { label: tr.tools.find, kbd: 'Ctrl+F', run: () => document.getElementById('btn-find').click() },
-      { label: tr.proCompress, kbd: 'CLI', run: () => document.getElementById('btn-pro-compress').click() },
-      { label: tr.proExportDocx, kbd: 'CLI', run: () => document.getElementById('btn-pro-docx').click() },
-      { label: tr.proPreflightRun, kbd: 'CLI', run: () => document.getElementById('btn-run-preflight').click() },
-      { label: tr.openDesktop, kbd: 'App', run: () => this._openInDesktop() },
+      { label: tr.proCompress, kbd: '', run: () => document.getElementById('btn-pro-compress').click() },
+      { label: tr.proExportDocx, kbd: '', run: () => document.getElementById('btn-pro-docx').click() },
+      { label: tr.proPreflightRun, kbd: '', run: () => document.getElementById('btn-run-preflight').click() },
       { label: tr.invert, kbd: '', run: () => document.getElementById('btn-invert').click() },
       { label: tr.print, kbd: 'Ctrl+P', run: () => window.print() },
     ];
@@ -1339,5 +1316,5 @@ function readImageFile(file) {
   });
 }
 
-const app = new PaperbatViewerApp();
+const app = new AlasPdfViewerApp();
 app.init();

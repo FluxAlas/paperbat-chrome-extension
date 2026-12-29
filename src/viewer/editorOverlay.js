@@ -1,8 +1,10 @@
 // Interactive SVG + DOM annotation overlay wired to AnnotationStore.
-// Supports WYSIWYG PDF-point SVG vector rendering, coalesced stylus capture, single-tap vector dots,
-// toggleable stylus stabilizer, dual-mode geometric vector eraser (partial area & whole stroke),
-// hardware stylus eraser tail, select/drag/resize/delete, hand pan, markup, text, notes, shapes,
-// redaction, stamps, signatures, and images.
+// Features:
+// - WYSIWYG PDF-point SVG rendering (1:1 with saved PDF)
+// - Coalesced 120-240Hz stylus capture, single-tap vector dots, 5-level stabilizer (default very_low)
+// - Xournal++-style Select Region tool: drag-box multi-selection, group drag/move, resize, recolor, duplicate, delete & arrow nudge
+// - Live true-shape SVG previews while drawing circle/ellipse (Shift = perfect circle), rect, line, arrow, highlight & redact
+// - Dual-mode geometric vector eraser (partial area splitting & whole-stroke Edge-style) + hardware stylus eraser tail
 
 import {
   DEFAULT_PAGE_W,
@@ -12,6 +14,10 @@ import {
   StrokeStabilizer,
   buildSvgPathD,
   eraseStrokes,
+  computeGroupBounds,
+  findAnnotationsInRect,
+  translateAnnotation,
+  scaleAnnotationInGroup,
 } from './inkEngine.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -25,13 +31,11 @@ function svgEl(tag, attrs = {}) {
 }
 
 export class EditorOverlayManager {
-  constructor({ store, scrollContainer, getLabels, onSelectChange, onNeedSignature, onStampPick }) {
+  constructor({ store, scrollContainer, getLabels, onSelectChange }) {
     this.store = store;
     this.scrollContainer = scrollContainer;
     this.getLabels = getLabels || (() => ({}));
     this.onSelectChange = onSelectChange || (() => {});
-    this.onNeedSignature = onNeedSignature || (() => {});
-    this.onStampPick = onStampPick || (() => {});
 
     this.tool = 'select';
     this.color = '#1473e6';
@@ -40,15 +44,16 @@ export class EditorOverlayManager {
     this.bold = false;
     this.italic = false;
     this.stabilizerEnabled = true;
-    this.stabilizerStrength = 'medium';
-    this.eraserMode = 'partial'; // 'partial' (area/pixel) | 'stroke' (whole vector like Edge)
-    this.eraserRadius = 16; // PDF points
+    this.stabilizerStrength = 'very_low';
+    this.eraserMode = 'partial';
+    this.eraserRadius = 16;
 
     this.pendingStamp = { text: 'APPROVED', color: '#16a34a' };
-    this.pendingImage = null; // { dataUrl, aspectRatio, isSignature }
+    this.pendingImage = null;
 
-    this.selected = null; // { pageId, annId }
-    this.overlays = new Map(); // pageId -> overlay HTMLElement
+    // Multi-object selection (Xournal++ style): { pageId, ids: Set<string> } | null
+    this.selection = null;
+    this.overlays = new Map();
     this._handPan = null;
     this._selectionPopup = null;
     this._eraserCursor = null;
@@ -68,7 +73,7 @@ export class EditorOverlayManager {
   setTool(tool) {
     this.tool = tool;
     this.scrollContainer.dataset.tool = tool;
-    if (tool !== 'select') {
+    if (tool !== 'select' && tool !== 'select-region') {
       this.clearSelection();
     }
     if (tool !== 'eraser') {
@@ -81,9 +86,10 @@ export class EditorOverlayManager {
 
   setColor(color) {
     this.color = color;
-    if (this.selected) {
-      this.store.updateAnnotation(this.selected.pageId, this.selected.annId, { color });
-      this.renderPage(this.selected.pageId);
+    if (this.selection && this.selection.ids.size > 0) {
+      const { pageId, ids } = this.selection;
+      this.store.updateAnnotationsBatch(pageId, [...ids], (ann) => ({ ...ann, color }));
+      this.renderPage(pageId);
     }
   }
 
@@ -117,23 +123,66 @@ export class EditorOverlayManager {
     this.setTool('stamp');
   }
 
-  clearSelection() {
-    this.selected = null;
-    this.onSelectChange(null);
-    for (const pageId of this.overlays.keys()) {
-      this.renderPage(pageId);
+  hasSelection() {
+    return Boolean(this.selection && this.selection.ids.size > 0);
+  }
+
+  _isSelected(pageId, annId) {
+    return Boolean(this.selection && this.selection.pageId === pageId && this.selection.ids.has(annId));
+  }
+
+  selectIds(pageId, ids) {
+    const valid = (ids || []).filter(Boolean);
+    if (!valid.length) {
+      this.clearSelection();
+      return;
     }
+    const prevPage = this.selection?.pageId;
+    this.selection = { pageId, ids: new Set(valid) };
+    this.onSelectChange({ pageId, ids: [...this.selection.ids] });
+    if (prevPage && prevPage !== pageId) this.renderPage(prevPage);
+    this.renderPage(pageId);
+  }
+
+  clearSelection() {
+    if (!this.selection) return;
+    const prevPage = this.selection.pageId;
+    this.selection = null;
+    this.onSelectChange(null);
+    if (prevPage) this.renderPage(prevPage);
   }
 
   deleteSelected() {
-    if (!this.selected) return false;
-    const { pageId, annId } = this.selected;
-    const ok = this.store.deleteAnnotation(pageId, annId);
+    if (!this.hasSelection()) return false;
+    const { pageId, ids } = this.selection;
+    const ok = this.store.deleteAnnotationsBatch(pageId, [...ids]);
     if (ok) {
-      this.selected = null;
+      this.selection = null;
       this.onSelectChange(null);
       this.renderPage(pageId);
     }
+    return ok;
+  }
+
+  duplicateSelected() {
+    if (!this.hasSelection()) return false;
+    const { pageId, ids } = this.selection;
+    const newIds = this.store.duplicateAnnotationsBatch(pageId, [...ids], 0.02, 0.02, translateAnnotation);
+    if (newIds.length) {
+      this.selectIds(pageId, newIds);
+      return true;
+    }
+    return false;
+  }
+
+  nudgeSelected(dxPt, dyPt) {
+    if (!this.hasSelection()) return false;
+    const { pageId, ids } = this.selection;
+    const { vw, vh } = this._getPageDims(pageId);
+    const dx = dxPt / vw;
+    const dy = dyPt / vh;
+    const ok = this.store.updateAnnotationsBatch(pageId, [...ids], (ann) => translateAnnotation(ann, dx, dy));
+    if (ok) this.renderPage(pageId);
     return ok;
   }
 
@@ -169,9 +218,11 @@ export class EditorOverlayManager {
       preserveAspectRatio: 'none',
     });
 
+    const isMultiSelected = this.selection && this.selection.pageId === pageId && this.selection.ids.size > 0;
     let hasSvg = false;
+
     for (const ann of anns) {
-      const isSelected = this.selected && this.selected.pageId === pageId && this.selected.annId === ann.id;
+      const isSelected = this._isSelected(pageId, ann.id);
 
       if (ann.type === 'highlight' || ann.type === 'underline' || ann.type === 'strikeout') {
         hasSvg = true;
@@ -219,23 +270,44 @@ export class EditorOverlayManager {
 
         if (dot) {
           const c = dotCenter(ann.points);
+          const hitCircle = svgEl('circle', {
+            cx: (c.x * vw).toFixed(2),
+            cy: (c.y * vh).toFixed(2),
+            r: Math.max(6, sw * 0.8).toFixed(2),
+            fill: 'transparent',
+            'pointer-events': 'all',
+          });
+          hitCircle.style.cursor = 'pointer';
+          hitCircle.addEventListener('pointerdown', (e) => this._onAnnotSelect(e, pageId, ann));
+
           const circle = svgEl('circle', {
             cx: (c.x * vw).toFixed(2),
             cy: (c.y * vh).toFixed(2),
             r: Math.max(0.75, sw * 0.5).toFixed(2),
             fill: col,
             'fill-opacity': op,
-            'pointer-events': 'all',
+            'pointer-events': 'none',
           });
           if (isSelected) {
             circle.setAttribute('stroke', '#1473e6');
-            circle.setAttribute('stroke-width', '1.2');
+            circle.setAttribute('stroke-width', '1.4');
           }
-          circle.style.cursor = 'pointer';
-          circle.addEventListener('pointerdown', (e) => this._onAnnotSelect(e, pageId, ann));
-          svg.appendChild(circle);
+          svg.append(circle, hitCircle);
         } else {
           const d = buildSvgPathD(ann.points, vw, vh, Boolean(ann.smoothed));
+          // Wide transparent hit path so thin handwritten strokes are easy to click & select
+          const hitPath = svgEl('path', {
+            d,
+            fill: 'none',
+            stroke: 'transparent',
+            'stroke-width': Math.max(12, sw + 8),
+            'stroke-linecap': 'round',
+            'stroke-linejoin': 'round',
+            'pointer-events': 'stroke',
+          });
+          hitPath.style.cursor = 'pointer';
+          hitPath.addEventListener('pointerdown', (e) => this._onAnnotSelect(e, pageId, ann));
+
           const path = svgEl('path', {
             d,
             fill: 'none',
@@ -244,14 +316,23 @@ export class EditorOverlayManager {
             'stroke-width': sw,
             'stroke-linecap': 'round',
             'stroke-linejoin': 'round',
-            'pointer-events': 'stroke',
+            'pointer-events': 'none',
           });
           if (isSelected) {
-            path.setAttribute('stroke-dasharray', `${sw * 2} ${sw}`);
+            const halo = svgEl('path', {
+              d,
+              fill: 'none',
+              stroke: '#1473e6',
+              'stroke-opacity': 0.35,
+              'stroke-width': sw + 4,
+              'stroke-linecap': 'round',
+              'stroke-linejoin': 'round',
+              'pointer-events': 'none',
+            });
+            svg.append(halo, path, hitPath);
+          } else {
+            svg.append(path, hitPath);
           }
-          path.style.cursor = 'pointer';
-          path.addEventListener('pointerdown', (e) => this._onAnnotSelect(e, pageId, ann));
-          svg.appendChild(path);
         }
       } else if (ann.type === 'shape') {
         hasSvg = true;
@@ -292,6 +373,7 @@ export class EditorOverlayManager {
             }));
           }
         }
+        node.style.cursor = 'pointer';
         node.addEventListener('pointerdown', (e) => this._onAnnotSelect(e, pageId, ann));
         svg.appendChild(node);
       } else if (ann.type === 'redact') {
@@ -302,7 +384,7 @@ export class EditorOverlayManager {
         el.style.width = `${ann.w * 100}%`;
         el.style.height = `${ann.h * 100}%`;
         el.addEventListener('pointerdown', (e) => this._onAnnotDrag(e, pageId, overlay, ann));
-        if (isSelected) this._appendDeleteHandle(el, pageId, ann.id);
+        if (isSelected && !isMultiSelected) this._appendDeleteHandle(el, pageId, ann.id);
         overlay.appendChild(el);
       } else if (ann.type === 'text') {
         const el = document.createElement('div');
@@ -320,7 +402,7 @@ export class EditorOverlayManager {
           e.stopPropagation();
           this._openInlineTextEditor(pageId, overlay, ann);
         });
-        if (isSelected) this._appendDeleteHandle(el, pageId, ann.id);
+        if (isSelected && !isMultiSelected) this._appendDeleteHandle(el, pageId, ann.id);
         overlay.appendChild(el);
       } else if (ann.type === 'note') {
         const el = document.createElement('button');
@@ -344,7 +426,7 @@ export class EditorOverlayManager {
         el.style.borderColor = ann.color || '#e11d48';
         el.textContent = ann.text || 'APPROVED';
         el.addEventListener('pointerdown', (e) => this._onAnnotDrag(e, pageId, overlay, ann));
-        if (isSelected) this._appendDeleteHandle(el, pageId, ann.id);
+        if (isSelected && !isMultiSelected) this._appendDeleteHandle(el, pageId, ann.id);
         overlay.appendChild(el);
       } else if ((ann.type === 'image' || ann.type === 'signature') && ann.dataUrl) {
         const wrap = document.createElement('div');
@@ -358,7 +440,7 @@ export class EditorOverlayManager {
         img.draggable = false;
         wrap.appendChild(img);
         wrap.addEventListener('pointerdown', (e) => this._onAnnotDrag(e, pageId, overlay, ann));
-        if (isSelected) {
+        if (isSelected && !isMultiSelected) {
           this._appendResizeHandle(wrap, pageId, overlay, ann);
           this._appendDeleteHandle(wrap, pageId, ann.id);
         }
@@ -369,6 +451,152 @@ export class EditorOverlayManager {
     if (hasSvg) {
       overlay.prepend(svg);
     }
+
+    // Render Xournal++-style interactive selection bounding box for selected stroke(s)/object(s)
+    if (isMultiSelected) {
+      const selectedAnns = anns.filter((a) => this.selection.ids.has(a.id));
+      const needsGroupBox =
+        selectedAnns.length > 1 ||
+        selectedAnns.some((a) => a.type === 'draw' || a.type === 'shape' || a.type === 'highlight' || a.type === 'underline' || a.type === 'strikeout') ||
+        this.tool === 'select-region';
+      if (selectedAnns.length > 0 && needsGroupBox) {
+        const box = computeGroupBounds(selectedAnns, vw, vh);
+        if (box) this._renderGroupSelectionBox(pageId, overlay, box, selectedAnns.length);
+      }
+    }
+  }
+
+  _renderGroupSelectionBox(pageId, overlay, box, count) {
+    const labels = this.getLabels();
+    const el = document.createElement('div');
+    el.className = 'selection-group-box';
+    const w = Math.max(0.015, box.maxX - box.minX);
+    const h = Math.max(0.015, box.maxY - box.minY);
+    el.style.left = `${box.minX * 100}%`;
+    el.style.top = `${box.minY * 100}%`;
+    el.style.width = `${w * 100}%`;
+    el.style.height = `${h * 100}%`;
+
+    // Floating toolbar above selection box (count badge, Duplicate, Delete)
+    const bar = document.createElement('div');
+    bar.className = 'selection-group-bar';
+    const badge = document.createElement('span');
+    badge.className = 'selection-group-count';
+    badge.textContent = labels.selectionCount ? labels.selectionCount(count) : `${count}`;
+
+    const dupBtn = document.createElement('button');
+    dupBtn.type = 'button';
+    dupBtn.className = 'sel-bar-btn';
+    dupBtn.textContent = '⧉';
+    dupBtn.title = labels.orgDuplicate || 'Duplicate';
+    dupBtn.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      this.duplicateSelected();
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'sel-bar-btn danger';
+    delBtn.textContent = '×';
+    delBtn.title = labels.delete || 'Delete';
+    delBtn.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      this.deleteSelected();
+    });
+
+    bar.append(badge, dupBtn, delBtn);
+    el.appendChild(bar);
+
+    // Drag body to move all selected strokes/annotations together (single Undo!)
+    el.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('button') || e.target.classList.contains('annot-resize-handle')) return;
+      e.stopPropagation();
+      e.preventDefault();
+      const rect = overlay.getBoundingClientRect();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const selIds = [...this.selection.ids];
+      const origSnapshot = this.store.getAnnotations(pageId).filter((a) => this.selection.ids.has(a.id));
+      const origMap = new Map(origSnapshot.map((a) => [a.id, a]));
+      let didPush = false;
+
+      const onMove = (ev) => {
+        const rawDx = ev.clientX - startX;
+        const rawDy = ev.clientY - startY;
+        if (!didPush && Math.hypot(rawDx, rawDy) < 2) return;
+        if (!didPush) {
+          this.store.pushSnapshot();
+          didPush = true;
+        }
+        // Clamp group delta so nothing clips off-page
+        let dx = rawDx / rect.width;
+        let dy = rawDy / rect.height;
+        dx = Math.max(-box.minX, Math.min(1 - box.maxX, dx));
+        dy = Math.max(-box.minY, Math.min(1 - box.maxY, dy));
+
+        this.store.updateAnnotationsBatch(
+          pageId,
+          selIds,
+          (ann) => translateAnnotation(origMap.get(ann.id) || ann, dx, dy),
+          false
+        );
+        this.renderPage(pageId);
+      };
+
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    });
+
+    // Bottom-right scale handle for resizing selected strokes/group cleanly
+    const resize = document.createElement('div');
+    resize.className = 'annot-resize-handle';
+    resize.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      const rect = overlay.getBoundingClientRect();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const selIds = [...this.selection.ids];
+      const origSnapshot = this.store.getAnnotations(pageId).filter((a) => this.selection.ids.has(a.id));
+      const origMap = new Map(origSnapshot.map((a) => [a.id, a]));
+      this.store.pushSnapshot();
+
+      const onMove = (ev) => {
+        const dx = (ev.clientX - startX) / rect.width;
+        const dy = (ev.clientY - startY) / rect.height;
+        const newBox = {
+          minX: box.minX,
+          minY: box.minY,
+          maxX: Math.max(box.minX + 0.02, Math.min(1, box.maxX + dx)),
+          maxY: Math.max(box.minY + 0.02, Math.min(1, box.maxY + dy)),
+        };
+        this.store.updateAnnotationsBatch(
+          pageId,
+          selIds,
+          (ann) => scaleAnnotationInGroup(origMap.get(ann.id) || ann, box, newBox),
+          false
+        );
+        this.renderPage(pageId);
+      };
+
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    });
+    el.appendChild(resize);
+
+    overlay.appendChild(el);
   }
 
   _appendDeleteHandle(parent, pageId, annId) {
@@ -379,7 +607,7 @@ export class EditorOverlayManager {
     btn.addEventListener('pointerdown', (e) => {
       e.stopPropagation();
       this.store.deleteAnnotation(pageId, annId);
-      this.selected = null;
+      this.selection = null;
       this.onSelectChange(null);
       this.renderPage(pageId);
     });
@@ -414,19 +642,22 @@ export class EditorOverlayManager {
   }
 
   _onAnnotSelect(e, pageId, ann) {
-    if (this.tool !== 'select') return;
+    if (this.tool !== 'select' && this.tool !== 'select-region') return;
     e.stopPropagation();
-    this.selected = { pageId, annId: ann.id };
-    this.onSelectChange({ pageId, annotation: ann });
-    this.renderAll();
+    if (e.shiftKey && this.selection && this.selection.pageId === pageId) {
+      const next = new Set(this.selection.ids);
+      if (next.has(ann.id)) next.delete(ann.id);
+      else next.add(ann.id);
+      this.selectIds(pageId, [...next]);
+    } else {
+      this.selectIds(pageId, [ann.id]);
+    }
   }
 
   _onAnnotDrag(e, pageId, overlay, ann) {
-    if (this.tool !== 'select') return;
+    if (this.tool !== 'select' && this.tool !== 'select-region') return;
     e.stopPropagation();
-    this.selected = { pageId, annId: ann.id };
-    this.onSelectChange({ pageId, annotation: ann });
-    this.renderPage(pageId);
+    this.selectIds(pageId, [ann.id]);
 
     const rect = overlay.getBoundingClientRect();
     const startX = e.clientX;
@@ -506,6 +737,13 @@ export class EditorOverlayManager {
       const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
       const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
 
+      if (this.tool === 'select-region') {
+        if (e.target !== overlay) return;
+        e.preventDefault();
+        this._handleRegionSelect(e, pageId, overlay, rect, nx, ny);
+        return;
+      }
+
       if (this.tool === 'eraser' || (this.tool === 'draw' && isHardwareEraser)) {
         e.preventDefault();
         this._handleErase(e, pageId, overlay, rect, nx, ny);
@@ -550,8 +788,7 @@ export class EditorOverlayManager {
           dataUrl: this.pendingImage.dataUrl,
         });
         this.pendingImage = null;
-        this.selected = { pageId, annId: ann.id };
-        this.renderPage(pageId);
+        this.selectIds(pageId, [ann.id]);
         this.setTool('select');
         return;
       }
@@ -567,6 +804,64 @@ export class EditorOverlayManager {
         this._handleDragBox(e, pageId, overlay, rect, nx, ny, this.tool);
       }
     });
+  }
+
+  _handleRegionSelect(startEvent, pageId, overlay, rect, startX, startY) {
+    overlay.setPointerCapture(startEvent.pointerId);
+    const marquee = document.createElement('div');
+    marquee.className = 'region-select-marquee';
+    overlay.appendChild(marquee);
+
+    let endX = startX;
+    let endY = startY;
+
+    const update = () => {
+      marquee.style.left = `${Math.min(startX, endX) * 100}%`;
+      marquee.style.top = `${Math.min(startY, endY) * 100}%`;
+      marquee.style.width = `${Math.abs(endX - startX) * 100}%`;
+      marquee.style.height = `${Math.abs(endY - startY) * 100}%`;
+    };
+    update();
+
+    const onMove = (ev) => {
+      endX = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      endY = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+      update();
+    };
+
+    const finish = () => {
+      overlay.removeEventListener('pointermove', onMove);
+      overlay.removeEventListener('pointerup', finish);
+      overlay.removeEventListener('pointercancel', finish);
+      try { overlay.releasePointerCapture(startEvent.pointerId); } catch {}
+      marquee.remove();
+
+      const { vw, vh } = this._getPageDims(pageId);
+      const x = Math.min(startX, endX);
+      const y = Math.min(startY, endY);
+      const w = Math.abs(endX - startX);
+      const h = Math.abs(endY - startY);
+
+      if (w < 0.005 && h < 0.005) {
+        // Point click: test tiny hit box around click point
+        const padX = 8 / vw;
+        const padY = 8 / vh;
+        const hits = findAnnotationsInRect(
+          this.store.getAnnotations(pageId),
+          { x: x - padX, y: y - padY, w: padX * 2, h: padY * 2 },
+          vw,
+          vh
+        );
+        this.selectIds(pageId, hits.length ? [hits[hits.length - 1]] : []);
+      } else {
+        const hits = findAnnotationsInRect(this.store.getAnnotations(pageId), { x, y, w, h }, vw, vh);
+        this.selectIds(pageId, hits);
+      }
+    };
+
+    overlay.addEventListener('pointermove', onMove);
+    overlay.addEventListener('pointerup', finish);
+    overlay.addEventListener('pointercancel', finish);
   }
 
   _handleFreehand(startEvent, pageId, overlay, rect, startX, startY) {
@@ -709,42 +1004,152 @@ export class EditorOverlayManager {
     overlay.addEventListener('pointercancel', finish);
   }
 
+  // Live true-shape SVG preview (renders real <ellipse>, <line>, <arrow>, <rect>, etc. while dragging!)
   _handleDragBox(startEvent, pageId, overlay, rect, startX, startY, tool) {
     overlay.setPointerCapture(startEvent.pointerId);
-    const preview = document.createElement('div');
-    preview.className = 'annot-drag-preview';
-    if (tool === 'redact') preview.style.background = 'rgba(0,0,0,0.85)';
-    else if (tool === 'highlight') preview.style.background = this.color;
-    else preview.style.border = `2px solid ${this.color}`;
-    if (tool === 'highlight') preview.style.opacity = '0.35';
-    overlay.appendChild(preview);
+    const { vw, vh } = this._getPageDims(pageId);
+    const sw = Math.max(1, Number(this.strokeWidth) || 2.2);
+
+    const previewSvg = svgEl('svg', {
+      class: 'annot-svg preview shape-preview-svg',
+      viewBox: `0 0 ${vw} ${vh}`,
+      preserveAspectRatio: 'none',
+    });
+
+    let shapeEl;
+    let arrowHeadEl = null;
+    if (tool === 'ellipse') {
+      shapeEl = svgEl('ellipse', {
+        cx: startX * vw,
+        cy: startY * vh,
+        rx: 0,
+        ry: 0,
+        fill: 'none',
+        stroke: this.color,
+        'stroke-width': sw,
+      });
+      previewSvg.appendChild(shapeEl);
+    } else if (tool === 'line' || tool === 'arrow') {
+      shapeEl = svgEl('line', {
+        x1: startX * vw,
+        y1: startY * vh,
+        x2: startX * vw,
+        y2: startY * vh,
+        stroke: this.color,
+        'stroke-width': sw,
+        'stroke-linecap': 'round',
+      });
+      previewSvg.appendChild(shapeEl);
+      if (tool === 'arrow') {
+        arrowHeadEl = svgEl('polyline', {
+          points: '',
+          fill: 'none',
+          stroke: this.color,
+          'stroke-width': sw,
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+        });
+        previewSvg.appendChild(arrowHeadEl);
+      }
+    } else if (tool === 'underline' || tool === 'strikeout') {
+      shapeEl = svgEl('line', {
+        x1: startX * vw,
+        y1: startY * vh,
+        x2: startX * vw,
+        y2: startY * vh,
+        stroke: this.color,
+        'stroke-width': Math.max(1.6, sw),
+        'stroke-linecap': 'round',
+      });
+      previewSvg.appendChild(shapeEl);
+    } else {
+      const isHighlight = tool === 'highlight';
+      const isRedact = tool === 'redact';
+      shapeEl = svgEl('rect', {
+        x: startX * vw,
+        y: startY * vh,
+        width: 0,
+        height: 0,
+        fill: isRedact ? '#000000' : isHighlight ? this.color : 'none',
+        'fill-opacity': isRedact ? 0.85 : isHighlight ? 0.35 : 0,
+        stroke: isRedact || isHighlight ? 'none' : this.color,
+        'stroke-width': sw,
+      });
+      previewSvg.appendChild(shapeEl);
+    }
+    overlay.appendChild(previewSvg);
 
     let endX = startX;
     let endY = startY;
 
-    const update = () => {
-      preview.style.left = `${Math.min(startX, endX) * 100}%`;
-      preview.style.top = `${Math.min(startY, endY) * 100}%`;
-      preview.style.width = `${Math.abs(endX - startX) * 100}%`;
-      preview.style.height = `${Math.abs(endY - startY) * 100}%`;
+    const update = (shiftHeld = false) => {
+      let ex = endX;
+      let ey = endY;
+
+      // Holding Shift constrains ellipse -> perfect circle, rect -> perfect square in isotropic PDF points
+      if (shiftHeld && (tool === 'ellipse' || tool === 'rect')) {
+        const dxPt = (ex - startX) * vw;
+        const dyPt = (ey - startY) * vh;
+        const side = Math.max(Math.abs(dxPt), Math.abs(dyPt));
+        ex = Math.max(0, Math.min(1, startX + (Math.sign(dxPt) || 1) * (side / vw)));
+        ey = Math.max(0, Math.min(1, startY + (Math.sign(dyPt) || 1) * (side / vh)));
+      }
+
+      const x = Math.min(startX, ex);
+      const y = Math.min(startY, ey);
+      const w = Math.abs(ex - startX);
+      const h = Math.abs(ey - startY);
+
+      if (tool === 'ellipse') {
+        shapeEl.setAttribute('cx', ((x + w * 0.5) * vw).toFixed(2));
+        shapeEl.setAttribute('cy', ((y + h * 0.5) * vh).toFixed(2));
+        shapeEl.setAttribute('rx', (w * vw * 0.5).toFixed(2));
+        shapeEl.setAttribute('ry', (h * vh * 0.5).toFixed(2));
+      } else if (tool === 'line' || tool === 'arrow') {
+        const x1 = startX * vw;
+        const y1 = startY * vh;
+        const x2 = ex * vw;
+        const y2 = ey * vh;
+        shapeEl.setAttribute('x2', x2.toFixed(2));
+        shapeEl.setAttribute('y2', y2.toFixed(2));
+        if (arrowHeadEl) {
+          const ang = Math.atan2(y2 - y1, x2 - x1);
+          const len = Math.max(8, sw * 4);
+          arrowHeadEl.setAttribute(
+            'points',
+            `${(x2 - len * Math.cos(ang - 0.52)).toFixed(2)},${(y2 - len * Math.sin(ang - 0.52)).toFixed(2)} ${x2.toFixed(2)},${y2.toFixed(2)} ${(x2 - len * Math.cos(ang + 0.52)).toFixed(2)},${(y2 - len * Math.sin(ang + 0.52)).toFixed(2)}`
+          );
+        }
+      } else if (tool === 'underline' || tool === 'strikeout') {
+        const ly = (tool === 'underline' ? y + h : y + h * 0.5) * vh;
+        shapeEl.setAttribute('x1', (x * vw).toFixed(2));
+        shapeEl.setAttribute('y1', ly.toFixed(2));
+        shapeEl.setAttribute('x2', ((x + w) * vw).toFixed(2));
+        shapeEl.setAttribute('y2', ly.toFixed(2));
+      } else {
+        shapeEl.setAttribute('x', (x * vw).toFixed(2));
+        shapeEl.setAttribute('y', (y * vh).toFixed(2));
+        shapeEl.setAttribute('width', (w * vw).toFixed(2));
+        shapeEl.setAttribute('height', (h * vh).toFixed(2));
+      }
+      return { x, y, w, h, ex, ey };
     };
-    update();
+
+    let lastGeom = update(false);
 
     const onMove = (ev) => {
       endX = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
       endY = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
-      update();
+      lastGeom = update(ev.shiftKey);
     };
 
     const onUp = () => {
       overlay.removeEventListener('pointermove', onMove);
       overlay.removeEventListener('pointerup', onUp);
       overlay.removeEventListener('pointercancel', onUp);
-      preview.remove();
-      const x = Math.min(startX, endX);
-      const y = Math.min(startY, endY);
-      const w = Math.abs(endX - startX);
-      const h = Math.abs(endY - startY);
+      try { overlay.releasePointerCapture(startEvent.pointerId); } catch {}
+      previewSvg.remove();
+      const { x, y, w, h, ex, ey } = lastGeom;
       if (w < 0.008 && h < 0.008) return;
 
       if (tool === 'highlight' || tool === 'underline' || tool === 'strikeout') {
@@ -766,10 +1171,10 @@ export class EditorOverlayManager {
           h,
           x1: startX,
           y1: startY,
-          x2: endX,
-          y2: endY,
+          x2: ex,
+          y2: ey,
           color: this.color,
-          strokeWidth: this.strokeWidth,
+          strokeWidth: sw,
         });
       }
       this.renderPage(pageId);
@@ -813,8 +1218,7 @@ export class EditorOverlayManager {
           italic: this.italic,
           rtl: /[\u0600-\u06FF\u0590-\u05FF]/.test(val),
         });
-        this.selected = { pageId, annId: ann.id };
-        this.renderPage(pageId);
+        this.selectIds(pageId, [ann.id]);
         this.setTool('select');
       }
     };

@@ -227,7 +227,8 @@ export async function savePdf({ sourcePdfBuffers, store, renderTextToPng = defau
   if (store.metadata.keywords) {
     outDoc.setKeywords(store.metadata.keywords.split(',').map((s) => s.trim()).filter(Boolean));
   }
-  outDoc.setProducer('Paperbat Studio for Chrome');
+  outDoc.setCreator('AlasPDF (based on Paperbat)');
+  outDoc.setProducer('AlasPDF (based on Paperbat)');
 
   for (const pageEntry of store.pages) {
     let pdfPage;

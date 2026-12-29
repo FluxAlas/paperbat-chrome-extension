@@ -3,32 +3,21 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Paperbat Studio</title>
+  <title>AlasPDF (based on Paperbat)</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
   <div class="popup">
     <header class="header">
       <div class="brand">
-        <img src="icons/icon-32.png" alt="Paperbat" width="24" height="24" />
+        <img src="icons/icon-32.png" alt="AlasPDF" width="26" height="26" />
         <div>
-          <div class="brand-name">Paperbat Studio</div>
-          <div class="brand-sub" id="subtitle">PDF Reader &amp; Editor</div>
+          <div class="brand-name">AlasPDF</div>
+          <div class="brand-sub" id="subtitle">based on Paperbat</div>
         </div>
       </div>
-      <span class="badge" id="host-badge">...</span>
+      <span class="badge ok" id="standalone-badge">Offline</span>
     </header>
-
-    <section class="status-card" id="status-card">
-      <div class="status-row">
-        <span class="dot" id="cli-dot"></span>
-        <span id="cli-status">Checking paperbat-cli...</span>
-      </div>
-      <div class="status-row">
-        <span class="dot" id="desktop-dot"></span>
-        <span id="desktop-status">Checking Paperbat Desktop...</span>
-      </div>
-    </section>
 
     <section class="controls">
       <label class="toggle-row" for="enabled-toggle">
@@ -46,12 +35,11 @@
     </section>
 
     <section class="actions">
-      <button type="button" class="primary-btn" id="open-studio-btn">Open Studio / Local PDF</button>
+      <button type="button" class="primary-btn" id="open-studio-btn">Open AlasPDF / Local PDF</button>
       <button type="button" class="secondary-btn" id="open-current-btn">Open Current Tab PDF</button>
-      <button type="button" class="secondary-btn" id="open-desktop-btn">Launch Paperbat Desktop</button>
     </section>
 
-    <footer class="footer" id="footer-hint">v1.1.6 · Offline &amp; Private</footer>
+    <footer class="footer" id="footer-hint">v1.2.0 · 100% Standalone &amp; Offline</footer>
   </div>
   <script src="popup.js"></script>
 </body>

@@ -1,11 +1,9 @@
-// Signature Studio modal: Draw, Type, and Photo Cutout (uses paperbat-cli cut-signature when connected,
-// with fast pure-canvas luminance background-removal fallback).
+// Signature Studio modal: Draw, Type, and Photo Cutout (100% standalone offline canvas processing).
 
-const STORAGE_KEY = 'paperbat_saved_signatures';
+const STORAGE_KEY = 'alaspdf_saved_signatures';
 
 export class SignatureModal {
-  constructor({ nativeBridge, getLabels, onPick }) {
-    this.nativeBridge = nativeBridge;
+  constructor({ getLabels, onPick }) {
     this.getLabels = getLabels;
     this.onPick = onPick;
     this.modal = null;
@@ -107,80 +105,58 @@ export class SignatureModal {
       typePreview.style.color = inkInput.value;
     });
 
-    // Photo cutout tab
-    let rawPhotoBytes = null;
-    let rawPhotoName = 'sig.png';
+    // Photo cutout tab (100% standalone offline canvas processing)
     let rawPhotoImg = null;
     let cutDataUrl = null;
     const cutCanvas = modal.querySelector('#sig-cut-canvas');
     const sensSlider = modal.querySelector('#sig-sens');
     const photoInput = modal.querySelector('#sig-photo-input');
 
-    const runCutout = async () => {
-      if (!rawPhotoBytes && !rawPhotoImg) return;
+    const runCutout = () => {
+      if (!rawPhotoImg) return;
       const sens = Number(sensSlider.value) || 0.55;
       const ink = inkInput.value;
-      // Try native paperbat-cli cutout first, fallback cleanly to pure-canvas threshold
-      if (this.nativeBridge && this.nativeBridge.lastStatus?.cliAvailable && rawPhotoBytes) {
-        try {
-          const outPng = await this.nativeBridge.cutSignature(rawPhotoBytes, {
-            sensitivity: sens,
-            ink,
-            fileName: rawPhotoName,
-          });
-          const blobUrl = URL.createObjectURL(new Blob([outPng], { type: 'image/png' }));
-          const im = await loadImg(blobUrl);
-          cutCanvas.width = im.width;
-          cutCanvas.height = im.height;
-          cutCanvas.getContext('2d').drawImage(im, 0, 0);
-          cutDataUrl = cutCanvas.toDataURL('image/png');
-          URL.revokeObjectURL(blobUrl);
-          return;
-        } catch {
-          // Fall back to browser canvas cutout
+      const w = Math.min(800, rawPhotoImg.width);
+      const h = Math.round(rawPhotoImg.height * (w / rawPhotoImg.width));
+      cutCanvas.width = w;
+      cutCanvas.height = h;
+      const cctx = cutCanvas.getContext('2d');
+      cctx.drawImage(rawPhotoImg, 0, 0, w, h);
+      const imgData = cctx.getImageData(0, 0, w, h);
+      const d = imgData.data;
+      const threshold = 255 * (0.45 + sens * 0.45);
+      const ir = parseInt(ink.slice(1, 3), 16) || 18;
+      const ig = parseInt(ink.slice(3, 5), 16) || 38;
+      const ib = parseInt(ink.slice(5, 7), 16) || 110;
+      for (let i = 0; i < d.length; i += 4) {
+        const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+        if (lum >= threshold) {
+          d[i + 3] = 0;
+        } else {
+          const alpha = Math.max(0, Math.min(255, Math.round(((threshold - lum) / threshold) * 320)));
+          d[i] = ir;
+          d[i + 1] = ig;
+          d[i + 2] = ib;
+          d[i + 3] = alpha;
         }
       }
-      if (rawPhotoImg) {
-        const w = Math.min(800, rawPhotoImg.width);
-        const h = Math.round(rawPhotoImg.height * (w / rawPhotoImg.width));
-        cutCanvas.width = w;
-        cutCanvas.height = h;
-        const cctx = cutCanvas.getContext('2d');
-        cctx.drawImage(rawPhotoImg, 0, 0, w, h);
-        const imgData = cctx.getImageData(0, 0, w, h);
-        const d = imgData.data;
-        const threshold = 255 * (0.45 + sens * 0.45);
-        const ir = parseInt(ink.slice(1, 3), 16) || 18;
-        const ig = parseInt(ink.slice(3, 5), 16) || 38;
-        const ib = parseInt(ink.slice(5, 7), 16) || 110;
-        for (let i = 0; i < d.length; i += 4) {
-          const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-          if (lum >= threshold) {
-            d[i + 3] = 0;
-          } else {
-            const alpha = Math.max(0, Math.min(255, Math.round(((threshold - lum) / threshold) * 320)));
-            d[i] = ir;
-            d[i + 1] = ig;
-            d[i + 2] = ib;
-            d[i + 3] = alpha;
-          }
-        }
-        cctx.putImageData(imgData, 0, 0);
-        cutDataUrl = cutCanvas.toDataURL('image/png');
-      }
+      cctx.putImageData(imgData, 0, 0);
+      cutDataUrl = cutCanvas.toDataURL('image/png');
     };
 
     photoInput.addEventListener('change', async () => {
       const f = photoInput.files?.[0];
       if (!f) return;
-      rawPhotoName = f.name;
-      rawPhotoBytes = new Uint8Array(await f.arrayBuffer());
       const url = URL.createObjectURL(f);
       rawPhotoImg = await loadImg(url);
       URL.revokeObjectURL(url);
-      await runCutout();
+      runCutout();
     });
     sensSlider.addEventListener('input', () => runCutout());
+    inkInput.addEventListener('input', () => {
+      typePreview.style.color = inkInput.value;
+      runCutout();
+    });
 
     // Render saved signatures
     const savedSec = modal.querySelector('.sig-saved-section');

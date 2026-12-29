@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Paperbat Studio</title>
+  <title>AlasPDF (based on Paperbat)</title>
   <link rel="icon" type="image/png" href="icons/icon-32.png" />
   <link rel="stylesheet" href="viewer.css" />
 </head>
@@ -14,11 +14,11 @@
       <div class="topbar-group">
         <button type="button" class="icon-btn" id="btn-toggle-left" title="Sidebar">☰</button>
         <div class="brand-pill">
-          <img src="icons/icon-32.png" alt="Paperbat" width="20" height="20" />
-          <span class="brand-title">Paperbat</span>
+          <img src="icons/icon-32.png" alt="AlasPDF" width="20" height="20" />
+          <span class="brand-title">AlasPDF</span>
         </div>
         <button type="button" class="top-btn" id="btn-open-file" title="Ctrl+O">📂</button>
-        <span class="file-name" id="file-name">Paperbat Studio</span>
+        <span class="file-name" id="file-name">AlasPDF (based on Paperbat)</span>
         <span class="dirty-dot hidden" id="dirty-dot" title="Unsaved">●</span>
       </div>
 
@@ -41,7 +41,7 @@
       </div>
 
       <div class="topbar-group">
-        <span class="host-pill offline" id="native-pill">...</span>
+        <span class="host-pill ok" id="standalone-pill">100% Standalone</span>
         <button type="button" class="icon-btn" id="btn-find" title="Ctrl+F">🔍</button>
         <button type="button" class="icon-btn" id="btn-invert" title="Night PDF">◐</button>
         <button type="button" class="icon-btn" id="btn-theme" title="Theme">☀</button>
@@ -49,7 +49,6 @@
           <button type="button" class="lang-opt" data-lang="fa">فارسی</button>
           <button type="button" class="lang-opt" data-lang="en">EN</button>
         </div>
-        <button type="button" class="top-btn" id="btn-desktop">Desktop</button>
         <button type="button" class="top-btn" id="btn-print" title="Ctrl+P">🖨</button>
         <button type="button" class="primary-top-btn" id="btn-save" title="Ctrl+S">Save</button>
         <button type="button" class="icon-btn" id="btn-cmd-palette" title="Ctrl+K">⌘</button>
@@ -58,10 +57,17 @@
       </div>
     </header>
 
-    <!-- Acrobat-style Editing Toolbar -->
+    <!-- Acrobat & Xournal++-style Editing Toolbar -->
     <nav class="editbar" id="editbar" aria-label="Editor tools">
       <div class="tool-group">
-        <button type="button" class="tool-btn active" data-tool="select" title="Select (V)">↖ <span data-i18n="tools.select">Select</span></button>
+        <button type="button" class="tool-btn active" data-tool="select" title="Select Text (V)">↖ <span data-i18n="tools.select">Text</span></button>
+        <button type="button" class="tool-btn" data-tool="select-region" id="btn-tool-select-region" title="Select Ink (G)">
+          <svg class="tool-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="3.5" y="3.5" width="14" height="14" rx="2" stroke="currentColor" stroke-width="1.9" stroke-dasharray="3.2 2.4"/>
+            <path d="M14 14l6.5 2.4-2.8 1.2-1.2 2.8L14 14z" fill="currentColor"/>
+          </svg>
+          <span data-i18n="tools.select-region">Select Ink</span>
+        </button>
         <button type="button" class="tool-btn" data-tool="hand" title="Hand (H)">✋ <span data-i18n="tools.hand">Hand</span></button>
       </div>
       <span class="divider"></span>
@@ -72,12 +78,19 @@
         <button type="button" class="tool-btn" data-tool="text" title="Add Text (T)">T <span data-i18n="tools.text">Text</span></button>
         <button type="button" class="tool-btn" data-tool="note" title="Sticky Note (S)">📝 <span data-i18n="tools.note">Note</span></button>
         <button type="button" class="tool-btn" data-tool="draw" title="Draw (D)">✎ <span data-i18n="tools.draw">Draw</span></button>
-        <button type="button" class="tool-btn" data-tool="eraser" title="Eraser (E)">⌫ <span data-i18n="tools.eraser">Eraser</span></button>
+        <button type="button" class="tool-btn" data-tool="eraser" id="btn-tool-eraser" title="Eraser (E)">
+          <svg class="tool-svg eraser-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M14.7 4.3a2.4 2.4 0 0 1 3.4 0l2.6 2.6a2.4 2.4 0 0 1 0 3.4l-7.9 7.9a2 2 0 0 1-1.4.6H7.6a2 2 0 0 1-1.4-.6l-2.9-2.9a2.4 2.4 0 0 1 0-3.4l7.4-7.6z" fill="#f472b6" fill-opacity="0.34" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M9.6 9.4l6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <path d="M13 18.8h7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <span data-i18n="tools.eraser">Eraser</span>
+        </button>
       </div>
       <span class="divider"></span>
       <div class="tool-group">
         <button type="button" class="tool-btn" data-tool="rect" id="btn-tool-rect" title="Rectangle">▭</button>
-        <button type="button" class="tool-btn" data-tool="ellipse" id="btn-tool-ellipse" title="Ellipse">◯</button>
+        <button type="button" class="tool-btn" data-tool="ellipse" id="btn-tool-ellipse" title="Circle / Ellipse">◯</button>
         <button type="button" class="tool-btn" data-tool="line" id="btn-tool-line" title="Line">╱</button>
         <button type="button" class="tool-btn" data-tool="arrow" id="btn-tool-arrow" title="Arrow">↗</button>
         <button type="button" class="tool-btn danger-tool" data-tool="redact" title="Redact (R)">■ <span data-i18n="tools.redact">Redact</span></button>
@@ -87,7 +100,7 @@
         <button type="button" class="tool-btn" id="btn-tool-signature">✍ <span data-i18n="tools.signature">Sign</span></button>
         <button type="button" class="tool-btn" id="btn-tool-image">🖼 <span data-i18n="tools.image">Image</span></button>
         <button type="button" class="tool-btn" id="btn-tool-stamp">🔖 <span data-i18n="tools.stamp">Stamp</span></button>
-        <button type="button" class="tool-btn" id="btn-tool-organize">⊞ <span data-i18n="tools.organize">Organize</span></button>
+        <button type="button" class="tool-btn" id="btn-tool-organize">⊞ <span data-i18n="tools.organize">Pages</span></button>
       </div>
       <span class="divider"></span>
       <div class="tool-group style-controls">
@@ -116,7 +129,7 @@
       </div>
     </nav>
 
-    <!-- Contextual Pen Stabilizer & Dual-Mode Eraser Sub-Bar -->
+    <!-- Contextual 5-Level Pen Stabilizer & Dual-Mode Eraser Sub-Bar -->
     <div class="ink-subbar hidden" id="ink-subbar">
       <div class="subbar-group hidden" id="draw-subcontrols">
         <span class="subbar-label" id="lbl-ink-colors">Ink:</span>
@@ -134,12 +147,21 @@
           <span class="stab-pill" id="lbl-stabilizer-state">ON</span>
         </button>
         <select id="stabilizer-strength" class="subbar-select" aria-label="Stabilizer strength">
+          <option value="very_low" selected id="opt-stab-vlow">Very Low (Default)</option>
           <option value="low" id="opt-stab-low">Low</option>
-          <option value="medium" selected id="opt-stab-med">Medium</option>
-          <option value="strong" id="opt-stab-strong">Strong</option>
+          <option value="medium" id="opt-stab-med">Medium</option>
+          <option value="high" id="opt-stab-high">High</option>
+          <option value="very_high" id="opt-stab-vhigh">Very High (Lines &amp; Shapes)</option>
         </select>
         <span class="divider"></span>
-        <button type="button" class="top-btn" id="btn-quick-eraser">⌫ <span data-i18n="tools.eraser">Eraser</span></button>
+        <button type="button" class="top-btn" id="btn-quick-eraser">
+          <svg class="tool-svg eraser-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M14.7 4.3a2.4 2.4 0 0 1 3.4 0l2.6 2.6a2.4 2.4 0 0 1 0 3.4l-7.9 7.9a2 2 0 0 1-1.4.6H7.6a2 2 0 0 1-1.4-.6l-2.9-2.9a2.4 2.4 0 0 1 0-3.4l7.4-7.6z" fill="#f472b6" fill-opacity="0.34" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M9.6 9.4l6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <path d="M13 18.8h7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <span data-i18n="tools.eraser">Eraser</span>
+        </button>
       </div>
 
       <div class="subbar-group hidden" id="eraser-subcontrols">
@@ -189,7 +211,7 @@
         </div>
       </aside>
 
-      <!-- Center Virtualized PDF Viewport -->
+      <!-- Center Virtualized PDF Viewport (strictly LTR per PDF.js spec) -->
       <main class="viewport-wrap">
         <div class="loading-bar hidden" id="loading-bar">
           <span class="spinner"></span>
@@ -206,8 +228,8 @@
 
         <section class="welcome-screen" id="welcome-screen">
           <div class="welcome-card">
-            <img src="icons/icon-128.png" alt="Paperbat" width="76" height="76" />
-            <h1 id="welcome-title">Paperbat Studio</h1>
+            <img src="icons/icon-128.png" alt="AlasPDF" width="76" height="76" />
+            <h1 id="welcome-title">AlasPDF (based on Paperbat)</h1>
             <p id="welcome-sub"></p>
             <button type="button" class="btn-primary lg" id="btn-welcome-open">Open PDF</button>
             <div class="welcome-hint" id="welcome-hint"></div>
@@ -220,18 +242,15 @@
         </div>
       </main>
 
-      <!-- Right Sidebar -->
+      <!-- Right Sidebar (100% Standalone Browser Tools) -->
       <aside class="sidebar right-sidebar" id="right-sidebar">
         <div class="sidebar-tabs">
-          <button type="button" class="stab active" data-right-tab="pro" id="rtab-pro">Pro Tools</button>
+          <button type="button" class="stab active" data-right-tab="pro" id="rtab-pro">Tools</button>
           <button type="button" class="stab" data-right-tab="comments" id="rtab-comments">Comments</button>
           <button type="button" class="stab" data-right-tab="props" id="rtab-props">Properties</button>
         </div>
         <div class="sidebar-body">
-          <!-- Paperbat Pro Tools (Native CLI powered) -->
           <div class="spane" id="rpane-pro">
-            <div class="pro-offline-note hidden" id="pro-offline-note"></div>
-
             <div class="pro-card">
               <div class="pro-card-title" id="lbl-pro-compress">Compress PDF</div>
               <select id="pro-compress-preset" class="text-input">
@@ -244,42 +263,25 @@
 
             <div class="pro-card">
               <div class="pro-card-title" id="lbl-pro-export">Export</div>
-              <div class="pro-grid-3">
+              <div class="pro-grid-2">
                 <button type="button" class="btn-ghost" id="btn-pro-docx">Word</button>
                 <button type="button" class="btn-ghost" id="btn-pro-md">MD</button>
                 <button type="button" class="btn-ghost" id="btn-pro-html">HTML</button>
-              </div>
-            </div>
-
-            <div class="pro-card">
-              <div class="pro-card-title" id="lbl-pro-ocr">Offline OCR</div>
-              <div class="pro-row">
-                <input type="text" id="pro-ocr-lang" class="text-input" value="auto" placeholder="auto / eng / fas" />
-                <input type="number" id="pro-ocr-dpi" class="text-input narrow" value="220" min="100" max="400" />
-              </div>
-              <button type="button" class="btn-ghost full" id="btn-pro-ocr">Run OCR</button>
-            </div>
-
-            <div class="pro-card">
-              <div class="pro-card-title" id="lbl-pro-protect">AES-256 Security</div>
-              <input type="password" id="pro-protect-pass" class="text-input" placeholder="Password" />
-              <div class="pro-grid-2">
-                <button type="button" class="btn-ghost" id="btn-pro-protect">Encrypt</button>
-                <button type="button" class="btn-ghost" id="btn-pro-unlock">Unlock</button>
+                <button type="button" class="btn-ghost" id="btn-pro-txt">TXT</button>
               </div>
             </div>
 
             <div class="pro-card">
               <div class="pro-card-title" id="lbl-pro-wm">Watermark</div>
-              <input type="text" id="pro-wm-text" class="text-input" placeholder="CONFIDENTIAL" />
+              <input type="text" id="pro-wm-text" class="text-input" dir="auto" placeholder="CONFIDENTIAL" />
               <button type="button" class="btn-ghost full" id="btn-pro-wm">Apply Watermark</button>
             </div>
 
             <div class="pro-card">
               <div class="pro-card-title" id="lbl-pro-bates">Bates &amp; Page Numbers</div>
-              <input type="text" id="pro-bates-prefix" class="text-input" placeholder="EXH-" />
-              <input type="text" id="pro-bates-header" class="text-input" placeholder="Header" />
-              <input type="text" id="pro-bates-footer" class="text-input" placeholder="Footer" />
+              <input type="text" id="pro-bates-prefix" class="text-input" dir="auto" placeholder="EXH-" />
+              <input type="text" id="pro-bates-header" class="text-input" dir="auto" placeholder="Header" />
+              <input type="text" id="pro-bates-footer" class="text-input" dir="auto" placeholder="Footer" />
               <label class="check-row"><input type="checkbox" id="pro-bates-pagenums" checked /> <span id="lbl-bates-pn">Page numbers</span></label>
               <button type="button" class="btn-ghost full" id="btn-pro-bates">Apply</button>
             </div>
@@ -294,10 +296,8 @@
             </div>
           </div>
 
-          <!-- Comments / Annotations Panel -->
           <div class="spane hidden" id="rpane-comments"></div>
 
-          <!-- Properties Panel -->
           <div class="spane hidden" id="rpane-props">
             <div class="prop-group">
               <label for="prop-title" id="lbl-prop-title">Title</label>

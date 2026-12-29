@@ -300,6 +300,12 @@ html, body {
   font-weight: 500;
 }
 
+.tool-svg {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
 .tool-btn.active {
   background: var(--blue-soft);
   border-color: var(--blue);
@@ -694,6 +700,11 @@ html, body {
   pointer-events: auto;
   cursor: crosshair;
 }
+.pdf-annot-overlay[data-tool="select-region"] {
+  pointer-events: auto;
+  cursor: crosshair;
+  touch-action: none;
+}
 .pdf-annot-overlay[data-tool="draw"],
 .pdf-annot-overlay[data-tool="eraser"] {
   touch-action: none;
@@ -701,6 +712,67 @@ html, body {
 .pdf-annot-overlay[data-tool="eraser"] {
   cursor: none;
 }
+
+/* Xournal++-style Region Selection Marquee & Group Move/Resize Box */
+.region-select-marquee {
+  position: absolute;
+  border: 1.5px dashed var(--blue);
+  background: rgba(20, 115, 230, 0.12);
+  pointer-events: none;
+  z-index: 20;
+}
+
+.selection-group-box {
+  position: absolute;
+  border: 1.5px dashed var(--blue);
+  background: rgba(20, 115, 230, 0.06);
+  border-radius: 3px;
+  cursor: move;
+  pointer-events: auto;
+  z-index: 18;
+  touch-action: none;
+}
+
+.selection-group-bar {
+  position: absolute;
+  top: -30px;
+  left: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--bg-floating);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  padding: 2px 6px;
+  box-shadow: var(--shadow-md);
+  white-space: nowrap;
+  cursor: default;
+  z-index: 22;
+}
+
+.selection-group-count {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  padding: 0 3px;
+}
+
+.sel-bar-btn {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.sel-bar-btn:hover { background: var(--bg-panel-hover); }
+.sel-bar-btn.danger { color: var(--danger); }
+.sel-bar-btn.danger:hover { background: var(--crimson-soft); }
 
 .eraser-cursor {
   position: fixed;

@@ -602,6 +602,70 @@ export class VirtualPageManager {
     await pdfPage.render({ canvasContext: ctx, viewport: vp }).promise;
   }
 
+  async extractAllPageTexts() {
+    const out = [];
+    for (const pageEntry of this.store.pages) {
+      if (pageEntry.isBlank) {
+        out.push('');
+        continue;
+      }
+      try {
+        const pdfPage = await this.getSourcePage(pageEntry);
+        if (!pdfPage) {
+          out.push('');
+          continue;
+        }
+        const content = await pdfPage.getTextContent();
+        let lineY = null;
+        let parts = [];
+        for (const item of content.items) {
+          if (!item || typeof item.str !== 'string') continue;
+          const y = item.transform ? Math.round(item.transform[5]) : null;
+          if (lineY !== null && y !== null && Math.abs(y - lineY) > 4) {
+            parts.push('\n');
+          } else if (parts.length && !parts[parts.length - 1].endsWith('\n') && !parts[parts.length - 1].endsWith(' ')) {
+            parts.push(' ');
+          }
+          parts.push(item.str);
+          if (y !== null) lineY = y;
+        }
+        out.push(parts.join('').trim());
+      } catch {
+        out.push('');
+      }
+    }
+    return out;
+  }
+
+  async renderPageToJpegBytes(pageIndex, dpi = 140, quality = 0.72) {
+    const pageEntry = this.store.pages[pageIndex];
+    if (!pageEntry || pageEntry.isBlank) return null;
+    const pdfPage = await this.getSourcePage(pageEntry);
+    if (!pdfPage) return null;
+    const scale = dpi / 72;
+    const vp = pdfPage.getViewport({ scale, rotation: (pdfPage.rotate + pageEntry.rotation) % 360 });
+    const canvas = document.createElement('canvas');
+    canvas.dir = 'ltr';
+    canvas.width = Math.max(1, Math.min(2800, Math.floor(vp.width)));
+    canvas.height = Math.max(1, Math.min(2800, Math.floor(vp.height)));
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.direction = 'ltr';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const drawScale = canvas.width / vp.width;
+    await pdfPage.render({
+      canvasContext: ctx,
+      viewport: vp,
+      transform: drawScale !== 1 ? [drawScale, 0, 0, drawScale, 0, 0] : null,
+    }).promise;
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+    canvas.width = 0;
+    canvas.height = 0;
+    if (!blob) return null;
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
   destroyDocs() {
     this.cancelAllTasks();
     for (const doc of this.sourceDocs) {

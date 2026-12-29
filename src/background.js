@@ -1,4 +1,5 @@
-import { NativeBridge, bytesToBase64 } from './native/bridge.js';
+// Standalone MV3 Service Worker for AlasPDF (based on Paperbat).
+// Zero native-host or external binary dependencies.
 
 const DEFAULT_SETTINGS = {
   enabled: true,
@@ -7,9 +8,18 @@ const DEFAULT_SETTINGS = {
   paperInvert: false,
 };
 
-const bypassedUrls = new Map(); // url -> expiry timestamp ms
+const bypassedUrls = new Map();
 const BYPASS_TTL_MS = 30_000;
-const nativeBridge = new NativeBridge();
+
+function bytesToBase64(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const blockSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < arr.length; i += blockSize) {
+    binary += String.fromCharCode(...arr.subarray(i, i + blockSize));
+  }
+  return btoa(binary);
+}
 
 function cleanupBypass() {
   const now = Date.now();
@@ -67,41 +77,18 @@ chrome.runtime.onInstalled.addListener(async () => {
 
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
-      id: 'paperbat-open-studio',
-      title: 'Open PDF in Paperbat Studio',
-      contexts: ['link', 'page'],
-    });
-    chrome.contextMenus.create({
-      id: 'paperbat-open-desktop',
-      title: 'Open PDF in Paperbat Desktop',
+      id: 'alaspdf-open-studio',
+      title: 'Open PDF in AlasPDF',
       contexts: ['link', 'page'],
     });
   });
 });
 
-chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId !== 'alaspdf-open-studio') return;
   const rawUrl = info.linkUrl || info.pageUrl || tab?.url || '';
-  if (!rawUrl) return;
-
-  if (info.menuItemId === 'paperbat-open-studio') {
-    if (rawUrl.startsWith(chrome.runtime.getURL('viewer.html'))) return;
-    chrome.tabs.create({ url: getViewerUrl(rawUrl) });
-  } else if (info.menuItemId === 'paperbat-open-desktop') {
-    try {
-      let pdfUrl = rawUrl;
-      const viewerPrefix = chrome.runtime.getURL('viewer.html') + '?file=';
-      if (rawUrl.startsWith(viewerPrefix)) {
-        pdfUrl = decodeURIComponent(rawUrl.slice(viewerPrefix.length));
-      }
-      const res = await fetch(pdfUrl);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const buf = new Uint8Array(await res.arrayBuffer());
-      const fileName = decodeURIComponent(pdfUrl.split('/').pop()?.split('?')[0] || 'document.pdf');
-      await nativeBridge.openDesktop(buf, fileName);
-    } catch (err) {
-      console.error('[Paperbat] open_desktop failed:', err);
-    }
-  }
+  if (!rawUrl || rawUrl.startsWith(chrome.runtime.getURL('viewer.html'))) return;
+  chrome.tabs.create({ url: getViewerUrl(rawUrl) });
 });
 
 // Intercept HTTP(S) PDF responses without blocking (MV3 compatible)
@@ -124,7 +111,7 @@ chrome.webRequest.onHeadersReceived.addListener(
   ['responseHeaders']
 );
 
-// Intercept file://*.pdf navigations when user enables "Allow access to file URLs"
+// Intercept file://*.pdf navigations when "Allow access to file URLs" is enabled
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   const url = changeInfo.url;
   if (!url || !url.startsWith('file://')) return;
@@ -165,11 +152,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     chrome.tabs.create({ url: getViewerUrl(msg.url) });
     sendResponse({ ok: true });
     return false;
-  }
-
-  if (msg.type === 'NATIVE_PING') {
-    nativeBridge.ping().then((res) => sendResponse(res));
-    return true;
   }
 
   return false;

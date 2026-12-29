@@ -219,6 +219,51 @@ export class AnnotationStore {
     return true;
   }
 
+  deleteAnnotationsBatch(pageId, annIds) {
+    const idSet = new Set(annIds);
+    const list = this.annotationsByPage[pageId];
+    if (!list || !idSet.size) return false;
+    const remaining = list.filter((a) => !idSet.has(a.id));
+    if (remaining.length === list.length) return false;
+    this.pushSnapshot();
+    this.annotationsByPage[pageId] = remaining;
+    this.isDirty = true;
+    this._emit('annotation');
+    return true;
+  }
+
+  updateAnnotationsBatch(pageId, annIds, transformFn, recordHistory = true) {
+    const idSet = new Set(annIds);
+    const list = this.annotationsByPage[pageId];
+    if (!list || !idSet.size) return false;
+    if (recordHistory) this.pushSnapshot();
+    this.annotationsByPage[pageId] = list.map((ann) => (idSet.has(ann.id) ? transformFn(ann) : ann));
+    this.isDirty = true;
+    this._emit('annotation');
+    return true;
+  }
+
+  duplicateAnnotationsBatch(pageId, annIds, dx = 0.02, dy = 0.02, translateFn = null) {
+    const idSet = new Set(annIds);
+    const list = this.annotationsByPage[pageId];
+    if (!list || !idSet.size) return [];
+    this.pushSnapshot();
+    const newIds = [];
+    const additions = [];
+    for (const ann of list) {
+      if (!idSet.has(ann.id)) continue;
+      const cloned = translateFn ? translateFn(ann, dx, dy) : deepClone(ann);
+      cloned.id = makeId('ann');
+      cloned.createdAt = Date.now();
+      newIds.push(cloned.id);
+      additions.push(cloned);
+    }
+    this.annotationsByPage[pageId] = [...list, ...additions];
+    this.isDirty = true;
+    this._emit('annotation');
+    return newIds;
+  }
+
   setFormValue(fieldName, value) {
     this.formValues[fieldName] = value;
     this.isDirty = true;

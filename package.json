@@ -1,16 +1,12 @@
 {
-  "name": "paperbat-chrome-extension",
-  "version": "1.1.6",
+  "name": "alaspdf-chrome-extension",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
-  "description": "Paperbat Studio — Lightweight, 60fps PDF Reader & Editor Chrome Extension powered by PDF.js, pdf-lib, and Paperbat CLI",
+  "description": "AlasPDF (based on Paperbat) — Standalone 60fps PDF Reader & Vector Stylus Editor for Google Chrome",
   "scripts": {
-    "generate-key": "node scripts/generate-key.mjs",
     "build": "node scripts/build.mjs",
-    "install-host": "bash scripts/install-native-host.sh",
-    "test": "node --test tests/unit.test.mjs",
-    "test:host": "python3 -m unittest native-host/test_host.py -v",
-    "setup": "node scripts/generate-key.mjs && node scripts/build.mjs && bash scripts/install-native-host.sh"
+    "test": "node --test tests/unit.test.mjs"
   },
   "dependencies": {
     "pdf-lib": "^1.17.1",

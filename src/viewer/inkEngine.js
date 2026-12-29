@@ -1,19 +1,19 @@
-// Pure-JS vector ink geometry engine:
-// - Zero-length dot detection (fixes Xournal++ 0-length vector dot bug by default)
-// - Toggleable real-time + corner-preserving post-stroke stylus stabilizer
-// - Unified smooth quadratic/cubic Bezier path builders (1:1 between SVG and PDF)
-// - Two-mode geometric vector eraser: 'partial' (exact area stroke-splitting) & 'stroke' (whole stroke like Edge)
-//
-// All Euclidean geometry runs in isotropic PDF-point space (vw, vh) so circles and
-// distances never distort on non-square pages (e.g. A4 595.28 x 841.89).
+// Pure-JS vector ink, stylus stabilizer, geometric snapping, Xournal++-style selection,
+// and dual-mode vector eraser engine.
+// All Euclidean math runs in isotropic PDF-point space (vw, vh) so circles & shapes never distort.
 
 export const DEFAULT_PAGE_W = 595.28;
 export const DEFAULT_PAGE_H = 841.89;
 
 export const STABILIZER_PRESETS = {
-  low: { lagPt: 4.5, minStepPt: 0.85, simplifyEps: 0.4, smoothPasses: 1 },
-  medium: { lagPt: 9.0, minStepPt: 1.15, simplifyEps: 0.75, smoothPasses: 2 },
-  strong: { lagPt: 16.0, minStepPt: 1.5, simplifyEps: 1.2, smoothPasses: 3 },
+  // Subtle polish only: removes 1px digitizer jitter and curves polylines into Beziers
+  // while preserving tiny letter features like Persian 'س' / 'ش' teeth 100%.
+  very_low: { lagPt: 1.4, minStepPt: 0.65, simplifyEps: 0.14, smoothPasses: 0, snapGeometry: false },
+  low: { lagPt: 3.2, minStepPt: 0.85, simplifyEps: 0.28, smoothPasses: 1, snapGeometry: false },
+  medium: { lagPt: 6.5, minStepPt: 1.1, simplifyEps: 0.5, smoothPasses: 1, snapGeometry: false },
+  high: { lagPt: 12.0, minStepPt: 1.35, simplifyEps: 0.85, smoothPasses: 2, snapGeometry: false },
+  // Strong stabilization + automatic straight line & geometric shape snapping (circles, rectangles, triangles).
+  very_high: { lagPt: 22.0, minStepPt: 1.8, simplifyEps: 1.5, smoothPasses: 3, snapGeometry: true },
 };
 
 function toPt(p, vw, vh) {
@@ -84,13 +84,10 @@ function isSharpCorner(prev, cur, next, cosThreshold = 0.35) {
   const l2 = Math.hypot(v2x, v2y);
   if (l1 < 1e-4 || l2 < 1e-4) return false;
   const cos = (v1x * v2x + v1y * v2y) / (l1 * l2);
-  // cos < 0.35 corresponds to a turn sharper than ~70 degrees (e.g. Persian د، ر، ک، 7)
   return cos < cosThreshold;
 }
 
 function isMacroCorner(pts, idx, minArmPt = 12.0, cosThreshold = 0.35) {
-  // Walk backward and forward along the polyline until each arm reaches >= minArmPt
-  // so high-frequency micro-tremor zigzags are NOT misclassified as real letter corners.
   let backIdx = idx;
   let backDist = 0;
   while (backIdx > 0 && backDist < minArmPt) {
@@ -113,7 +110,6 @@ export function rdpSimplifyPts(pts, eps) {
   keep[0] = 1;
   keep[pts.length - 1] = 1;
 
-  // Always protect genuine macro corners first
   for (let i = 1; i < pts.length - 1; i++) {
     if (isMacroCorner(pts, i, 14.0, 0.2)) {
       keep[i] = 1;
@@ -138,7 +134,6 @@ export function rdpSimplifyPts(pts, eps) {
     }
   }
 
-  // Run RDP between protected corner anchors
   let anchor = 0;
   for (let i = 1; i < pts.length; i++) {
     if (keep[i]) {
@@ -154,14 +149,128 @@ export function rdpSimplifyPts(pts, eps) {
   return out;
 }
 
-export function refineStroke(normPoints, vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_H, strength = 'medium') {
+/**
+ * Geometric shape recognizer used by `very_high` stabilizer mode:
+ * - Straight lines (with gentle horizontal/vertical axis alignment within ±4°)
+ * - Closed circles & ellipses
+ * - Closed triangles & rectangles
+ */
+export function snapGeometricShape(pts, vw, vh) {
+  if (!Array.isArray(pts) || pts.length < 3) return null;
+
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  let totalLen = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+    if (i > 0) totalLen += distPt(pts[i - 1], p);
+  }
+  const boxW = maxX - minX;
+  const boxH = maxY - minY;
+  const diag = Math.hypot(boxW, boxH);
+  if (diag < 12) return null;
+
+  const first = pts[0];
+  const last = pts[pts.length - 1];
+  const chordLen = distPt(first, last);
+
+  // 1) Straight line check
+  if (chordLen >= 12 && totalLen <= chordLen * 1.18) {
+    let maxDev = 0;
+    for (const p of pts) {
+      const d = perpDistToSegment(p, first, last);
+      if (d > maxDev) maxDev = d;
+    }
+    if (maxDev <= Math.max(5.5, chordLen * 0.065)) {
+      let end = { ...last };
+      const ang = Math.abs(Math.atan2(end.y - first.y, end.x - first.x));
+      const snapRad = (4.5 * Math.PI) / 180;
+      if (ang < snapRad || Math.abs(ang - Math.PI) < snapRad) {
+        end.y = first.y;
+      } else if (Math.abs(ang - Math.PI * 0.5) < snapRad) {
+        end.x = first.x;
+      }
+      return { points: [toNorm(first, vw, vh), toNorm(end, vw, vh)], smoothed: false, shapeKind: 'line' };
+    }
+  }
+
+  // 2) Closed geometric shape checks (circle/ellipse, rectangle, triangle)
+  const endGap = distPt(first, last);
+  if (endGap <= Math.max(22, diag * 0.28) && boxW >= 12 && boxH >= 12) {
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    let rx = boxW * 0.5;
+    let ry = boxH * 0.5;
+
+    // 2a) Circle / Ellipse fit
+    let radialErrSum = 0;
+    for (const p of pts) {
+      const normR = Math.hypot((p.x - cx) / rx, (p.y - cy) / ry);
+      radialErrSum += Math.abs(normR - 1);
+    }
+    const meanRadialErr = radialErrSum / pts.length;
+    if (meanRadialErr <= 0.145) {
+      const ratio = rx / ry;
+      if (ratio >= 0.82 && ratio <= 1.22) {
+        const r = (rx + ry) * 0.5;
+        rx = r;
+        ry = r;
+      }
+      const steps = 48;
+      const circlePts = [];
+      for (let i = 0; i <= steps; i++) {
+        const a = (i / steps) * Math.PI * 2;
+        circlePts.push(toNorm({ x: cx + Math.cos(a) * rx, y: cy + Math.sin(a) * ry }, vw, vh));
+      }
+      return { points: circlePts, smoothed: true, shapeKind: 'ellipse' };
+    }
+
+    // 2b) Polygon (Rectangle / Triangle) fit via coarse RDP
+    const closed = [...pts, first];
+    const coarse = rdpSimplifyPts(closed, Math.max(7, diag * 0.065));
+    // Remove closing duplicate for vertex count
+    const verts = coarse.length > 1 && distPt(coarse[0], coarse[coarse.length - 1]) < Math.max(18, diag * 0.2)
+      ? coarse.slice(0, -1)
+      : coarse;
+
+    if (verts.length === 4) {
+      // Check if perimeter hugs the axis-aligned bounding rectangle
+      let rectErrSum = 0;
+      for (const p of pts) {
+        const dEdge = Math.min(Math.abs(p.x - minX), Math.abs(p.x - maxX), Math.abs(p.y - minY), Math.abs(p.y - maxY));
+        rectErrSum += dEdge;
+      }
+      if (rectErrSum / pts.length <= Math.max(5.5, diag * 0.06)) {
+        const rectPts = [
+          toNorm({ x: minX, y: minY }, vw, vh),
+          toNorm({ x: maxX, y: minY }, vw, vh),
+          toNorm({ x: maxX, y: maxY }, vw, vh),
+          toNorm({ x: minX, y: maxY }, vw, vh),
+          toNorm({ x: minX, y: minY }, vw, vh),
+        ];
+        return { points: rectPts, smoothed: false, shapeKind: 'rect' };
+      }
+    }
+
+    if (verts.length === 3 || verts.length === 4) {
+      const polyPts = [...verts, verts[0]].map((p) => toNorm(p, vw, vh));
+      return { points: polyPts, smoothed: false, shapeKind: 'polygon' };
+    }
+  }
+
+  return null;
+}
+
+export function refineStroke(normPoints, vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_H, strength = 'very_low') {
   if (!Array.isArray(normPoints) || normPoints.length <= 2) {
     return Array.isArray(normPoints) ? normPoints.map((p) => ({ x: p.x, y: p.y })) : [];
   }
-  const preset = STABILIZER_PRESETS[strength] || STABILIZER_PRESETS.medium;
+  const preset = STABILIZER_PRESETS[strength] || STABILIZER_PRESETS.very_low;
   let pts = normPoints.map((p) => toPt(p, vw, vh));
 
-  // Corner-preserving smoothing passes (Laplacian weighted average skipping genuine macro corners)
   for (let pass = 0; pass < preset.smoothPasses; pass++) {
     const next = [pts[0]];
     for (let i = 1; i < pts.length - 1; i++) {
@@ -183,19 +292,19 @@ export function refineStroke(normPoints, vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_
 }
 
 export class StrokeStabilizer {
-  constructor({ enabled = true, strength = 'medium', vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_H, strokeWidth = 2.5 } = {}) {
+  constructor({ enabled = true, strength = 'very_low', vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_H, strokeWidth = 2.5 } = {}) {
     this.enabled = Boolean(enabled);
-    this.strength = STABILIZER_PRESETS[strength] ? strength : 'medium';
+    this.strength = STABILIZER_PRESETS[strength] ? strength : 'very_low';
     this.vw = vw || DEFAULT_PAGE_W;
     this.vh = vh || DEFAULT_PAGE_H;
     this.strokeWidth = Number(strokeWidth) || 2.5;
     this.preset = STABILIZER_PRESETS[this.strength];
 
     this.points = [];
+    this.rawPointsPt = [];
     this._startPt = null;
     this._filtered = null;
     this._prevRaw = null;
-    this._prevDir = null;
     this._maxRawSpread = 0;
   }
 
@@ -204,9 +313,9 @@ export class StrokeStabilizer {
     this._startPt = toPt(pt, this.vw, this.vh);
     this._filtered = { ...this._startPt };
     this._prevRaw = { ...this._startPt };
-    this._prevDir = null;
     this._maxRawSpread = 0;
     this.points = [pt];
+    this.rawPointsPt = [{ ...this._startPt }];
     return this.points;
   }
 
@@ -219,17 +328,18 @@ export class StrokeStabilizer {
     const spread = distPt(this._startPt, rawPt);
     if (spread > this._maxRawSpread) this._maxRawSpread = spread;
 
+    if (distPt(this.rawPointsPt[this.rawPointsPt.length - 1], rawPt) >= 0.5) {
+      this.rawPointsPt.push({ ...rawPt });
+    }
+
     const lastEmit = toPt(this.points[this.points.length - 1], this.vw, this.vh);
 
     if (!this.enabled) {
-      // Raw stylus mode: minimal sub-point dedup (0.5 pt), zero smoothing alteration
       if (distPt(lastEmit, rawPt) < 0.5) return false;
       this.points.push({ x: normPt.x, y: normPt.y });
       return true;
     }
 
-    // Sampling-rate-independent pull-string exponential stabilizer:
-    // Cancels micro hand tremor while tracking sustained strokes cleanly into sharp corners.
     const stepLen = distPt(this._prevRaw, rawPt);
     this._prevRaw = { ...rawPt };
     const w = 1 - Math.exp(-stepLen / this.preset.lagPt);
@@ -252,21 +362,30 @@ export class StrokeStabilizer {
       const endRaw = toPt(endNormPt, this.vw, this.vh);
       const spread = distPt(this._startPt, endRaw);
       if (spread > this._maxRawSpread) this._maxRawSpread = spread;
+      if (distPt(this.rawPointsPt[this.rawPointsPt.length - 1], endRaw) >= 0.4) {
+        this.rawPointsPt.push(endRaw);
+      }
     }
 
     const thresh = dotThresholdPt(this.strokeWidth);
     if (this._maxRawSpread < thresh) {
-      // Preserve single-tap dot explicitly (never swallowed by stabilizer!)
       const center = toNorm(this._startPt, this.vw, this.vh);
       return { points: [center], isDot: true, smoothed: this.enabled };
+    }
+
+    // In `very_high` mode, check geometric shape/line recognition on raw trajectory first
+    if (this.enabled && this.preset.snapGeometry) {
+      const snapped = snapGeometricShape(this.rawPointsPt, this.vw, this.vh);
+      if (snapped) {
+        return { points: snapped.points, isDot: false, smoothed: snapped.smoothed, snappedShape: snapped.shapeKind };
+      }
     }
 
     if (endNormPt) {
       const last = toPt(this.points[this.points.length - 1], this.vw, this.vh);
       const endPt = toPt(endNormPt, this.vw, this.vh);
       if (distPt(last, endPt) >= 0.4) {
-        if (this.enabled) {
-          // Catch up smoothly to exact pen-lift position without snapping abruptly
+        if (this.enabled && this.preset.lagPt >= 4) {
           const mid = {
             x: (this._filtered.x + endPt.x) * 0.5,
             y: (this._filtered.y + endPt.y) * 0.5,
@@ -294,10 +413,6 @@ export class StrokeStabilizer {
   }
 }
 
-/**
- * Generates an SVG path `d` string in PDF-point viewBox coordinates (0 0 vw vh).
- * Uses C1-continuous midpoint quadratic Beziers when smoothed && length >= 3.
- */
 export function buildSvgPathD(normPoints, vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_H, smoothed = false) {
   if (!Array.isArray(normPoints) || normPoints.length < 2) return '';
   const pts = normPoints.map((p) => toPt(p, vw, vh));
@@ -318,10 +433,6 @@ export function buildSvgPathD(normPoints, vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE
   return parts.join(' ');
 }
 
-/**
- * Converts PDF-space points into exact PDF path drawing segments ('line' or degree-elevated 'cubic' Bezier).
- * Matches buildSvgPathD() mathematically 1:1.
- */
 export function buildPdfStrokeSegments(pdfPoints, smoothed = false) {
   if (!Array.isArray(pdfPoints) || pdfPoints.length < 2) return [];
   const segs = [];
@@ -339,7 +450,6 @@ export function buildPdfStrokeSegments(pdfPoints, smoothed = false) {
       x: (ctrl.x + pdfPoints[i + 1].x) * 0.5,
       y: (ctrl.y + pdfPoints[i + 1].y) * 0.5,
     };
-    // Exact quadratic (cur, ctrl, end) -> cubic (cur, c1, c2, end) degree elevation
     const c1 = {
       x: cur.x + (2 / 3) * (ctrl.x - cur.x),
       y: cur.y + (2 / 3) * (ctrl.y - cur.y),
@@ -355,10 +465,6 @@ export function buildPdfStrokeSegments(pdfPoints, smoothed = false) {
   return segs;
 }
 
-/**
- * Flattens a stroke (including quadratic Bezier smoothed strokes) into dense PDF-point samples
- * for exact geometric area erasing.
- */
 export function flattenStrokeToPts(normPoints, vw, vh, smoothed = false, maxSegPt = 2.0) {
   const pts = normPoints.map((p) => toPt(p, vw, vh));
   if (pts.length <= 1) return pts;
@@ -401,10 +507,193 @@ export function flattenStrokeToPts(normPoints, vw, vh, smoothed = false, maxSegP
   return out;
 }
 
+// --- Xournal++-style Region Selection, Translation & Scaling ---
+
+function clamp01(v) {
+  return Math.max(0, Math.min(1, v));
+}
+
+export function getAnnotationBounds(ann, vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_H) {
+  if (!ann) return null;
+  if (ann.type === 'draw' && Array.isArray(ann.points) && ann.points.length >= 1) {
+    const padX = Math.max(2, (Number(ann.strokeWidth) || 2.5) * 0.6) / vw;
+    const padY = Math.max(2, (Number(ann.strokeWidth) || 2.5) * 0.6) / vh;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of ann.points) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    return {
+      minX: clamp01(minX - padX),
+      minY: clamp01(minY - padY),
+      maxX: clamp01(maxX + padX),
+      maxY: clamp01(maxY + padY),
+    };
+  }
+  if (ann.type === 'highlight' || ann.type === 'underline' || ann.type === 'strikeout') {
+    const rects = Array.isArray(ann.rects) && ann.rects.length ? ann.rects : [{ x: ann.x, y: ann.y, w: ann.w, h: ann.h }];
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const r of rects) {
+      minX = Math.min(minX, r.x);
+      minY = Math.min(minY, r.y);
+      maxX = Math.max(maxX, r.x + r.w);
+      maxY = Math.max(maxY, r.y + r.h);
+    }
+    return { minX, minY, maxX, maxY };
+  }
+  if (ann.type === 'shape' && (ann.shape === 'line' || ann.shape === 'arrow')) {
+    const x1 = ann.x1 ?? ann.x;
+    const y1 = ann.y1 ?? ann.y;
+    const x2 = ann.x2 ?? (ann.x + ann.w);
+    const y2 = ann.y2 ?? (ann.y + ann.h);
+    const padX = 4 / vw;
+    const padY = 4 / vh;
+    return {
+      minX: clamp01(Math.min(x1, x2) - padX),
+      minY: clamp01(Math.min(y1, y2) - padY),
+      maxX: clamp01(Math.max(x1, x2) + padX),
+      maxY: clamp01(Math.max(y1, y2) + padY),
+    };
+  }
+  if (ann.type === 'note') {
+    const rx = 14 / vw;
+    const ry = 14 / vh;
+    return {
+      minX: clamp01(ann.x - rx),
+      minY: clamp01(ann.y - ry),
+      maxX: clamp01(ann.x + rx),
+      maxY: clamp01(ann.y + ry),
+    };
+  }
+  if (typeof ann.x === 'number' && typeof ann.y === 'number') {
+    const w = typeof ann.w === 'number' ? ann.w : 0.16;
+    const h = typeof ann.h === 'number' ? ann.h : 0.04;
+    return { minX: ann.x, minY: ann.y, maxX: clamp01(ann.x + w), maxY: clamp01(ann.y + h) };
+  }
+  return null;
+}
+
+export function computeGroupBounds(annotations, vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_H) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  let found = false;
+  for (const ann of annotations) {
+    const b = getAnnotationBounds(ann, vw, vh);
+    if (!b) continue;
+    found = true;
+    if (b.minX < minX) minX = b.minX;
+    if (b.minY < minY) minY = b.minY;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.maxY > maxY) maxY = b.maxY;
+  }
+  return found ? { minX, minY, maxX, maxY } : null;
+}
+
+function rectsOverlap(a, b) {
+  return !(a.maxX < b.minX || a.minX > b.maxX || a.maxY < b.minY || a.minY > b.maxY);
+}
+
+function segmentIntersectsRect(a, b, r) {
+  // Fast endpoint-inside check
+  const inside = (p) => p.x >= r.minX && p.x <= r.maxX && p.y >= r.minY && p.y <= r.maxY;
+  if (inside(a) || inside(b)) return true;
+  if (Math.max(a.x, b.x) < r.minX || Math.min(a.x, b.x) > r.maxX || Math.max(a.y, b.y) < r.minY || Math.min(a.y, b.y) > r.maxY) {
+    return false;
+  }
+  const tl = { x: r.minX, y: r.minY };
+  const tr = { x: r.maxX, y: r.minY };
+  const br = { x: r.maxX, y: r.maxY };
+  const bl = { x: r.minX, y: r.maxY };
+  return (
+    segToSegDist(a, b, tl, tr) < 1e-6 ||
+    segToSegDist(a, b, tr, br) < 1e-6 ||
+    segToSegDist(a, b, br, bl) < 1e-6 ||
+    segToSegDist(a, b, bl, tl) < 1e-6
+  );
+}
+
+export function findAnnotationsInRect(annotations, rectNorm, vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_H) {
+  const r = {
+    minX: Math.min(rectNorm.x, rectNorm.x + rectNorm.w),
+    minY: Math.min(rectNorm.y, rectNorm.y + rectNorm.h),
+    maxX: Math.max(rectNorm.x, rectNorm.x + rectNorm.w),
+    maxY: Math.max(rectNorm.y, rectNorm.y + rectNorm.h),
+  };
+  const hits = [];
+  for (const ann of annotations) {
+    const b = getAnnotationBounds(ann, vw, vh);
+    if (!b || !rectsOverlap(b, r)) continue;
+    if (ann.type === 'draw' && Array.isArray(ann.points) && ann.points.length >= 2) {
+      let intersects = false;
+      for (let i = 1; i < ann.points.length; i++) {
+        if (segmentIntersectsRect(ann.points[i - 1], ann.points[i], r)) {
+          intersects = true;
+          break;
+        }
+      }
+      if (!intersects) continue;
+    }
+    hits.push(ann.id);
+  }
+  return hits;
+}
+
+export function translateAnnotation(ann, dx, dy) {
+  const copy = JSON.parse(JSON.stringify(ann));
+  if (copy.type === 'draw' && Array.isArray(copy.points)) {
+    copy.points = copy.points.map((p) => ({ x: clamp01(p.x + dx), y: clamp01(p.y + dy) }));
+    return copy;
+  }
+  if (Array.isArray(copy.rects)) {
+    copy.rects = copy.rects.map((r) => ({ ...r, x: clamp01(r.x + dx), y: clamp01(r.y + dy) }));
+  }
+  if (typeof copy.x === 'number') copy.x = clamp01(copy.x + dx);
+  if (typeof copy.y === 'number') copy.y = clamp01(copy.y + dy);
+  if (typeof copy.x1 === 'number') copy.x1 = clamp01(copy.x1 + dx);
+  if (typeof copy.y1 === 'number') copy.y1 = clamp01(copy.y1 + dy);
+  if (typeof copy.x2 === 'number') copy.x2 = clamp01(copy.x2 + dx);
+  if (typeof copy.y2 === 'number') copy.y2 = clamp01(copy.y2 + dy);
+  return copy;
+}
+
+export function scaleAnnotationInGroup(ann, oldBox, newBox) {
+  const oldW = Math.max(1e-5, oldBox.maxX - oldBox.minX);
+  const oldH = Math.max(1e-5, oldBox.maxY - oldBox.minY);
+  const newW = Math.max(0.01, newBox.maxX - newBox.minX);
+  const newH = Math.max(0.01, newBox.maxY - newBox.minY);
+  const sx = newW / oldW;
+  const sy = newH / oldH;
+  const mapX = (x) => clamp01(newBox.minX + (x - oldBox.minX) * sx);
+  const mapY = (y) => clamp01(newBox.minY + (y - oldBox.minY) * sy);
+
+  const copy = JSON.parse(JSON.stringify(ann));
+  if (copy.type === 'draw' && Array.isArray(copy.points)) {
+    copy.points = copy.points.map((p) => ({ x: mapX(p.x), y: mapY(p.y) }));
+    return copy;
+  }
+  if (Array.isArray(copy.rects)) {
+    copy.rects = copy.rects.map((r) => ({
+      x: mapX(r.x),
+      y: mapY(r.y),
+      w: Math.max(0.004, r.w * sx),
+      h: Math.max(0.004, r.h * sy),
+    }));
+  }
+  if (typeof copy.x === 'number') copy.x = mapX(copy.x);
+  if (typeof copy.y === 'number') copy.y = mapY(copy.y);
+  if (typeof copy.w === 'number') copy.w = Math.max(0.005, copy.w * sx);
+  if (typeof copy.h === 'number') copy.h = Math.max(0.005, copy.h * sy);
+  if (typeof copy.x1 === 'number') copy.x1 = mapX(copy.x1);
+  if (typeof copy.y1 === 'number') copy.y1 = mapY(copy.y1);
+  if (typeof copy.x2 === 'number') copy.x2 = mapX(copy.x2);
+  if (typeof copy.y2 === 'number') copy.y2 = mapY(copy.y2);
+  return copy;
+}
+
 // --- Distance & Circle-Segment Intersection Math for Two-Mode Eraser ---
 
 function segToSegDist(a, b, c, d) {
-  // Check proper intersection first
   const orient = (p, q, r) => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
   const onSeg = (p, q, r) =>
     q.x <= Math.max(p.x, r.x) + 1e-9 &&
@@ -432,10 +721,6 @@ function segToSegDist(a, b, c, d) {
   );
 }
 
-/**
- * Given segment (a, b) and circle (center, r), returns the interval [t0, t1] subset of [0, 1]
- * where the segment is INSIDE the circle, or null if completely outside.
- */
 function segmentInsideCircleInterval(a, b, center, r) {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
@@ -457,10 +742,6 @@ function segmentInsideCircleInterval(a, b, center, r) {
   return hi > lo ? [lo, hi] : null;
 }
 
-/**
- * Subtracts a circle (center, r) from a polyline in PDF-point space, returning 0..N surviving polylines.
- * Uses exact quadratic circle-segment intersections so cuts land precisely on the circular boundary.
- */
 function subtractCircleFromPolyline(pts, center, r) {
   if (pts.length < 2) {
     if (pts.length === 1 && distPt(pts[0], center) > r) return [pts];
@@ -513,10 +794,7 @@ function polylineLength(pts) {
 }
 
 function computeStrokeBBox(points, vw, vh) {
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const p of points) {
     const x = p.x * vw;
     const y = p.y * vh;
@@ -535,10 +813,6 @@ function makeSubId(baseId, idx) {
   return `${baseId}-s${idx}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-/**
- * Applies either 'partial' (area/pixel vector splitting) or 'stroke' (whole-stroke Edge-style)
- * erasing across a page's annotations along eraser drag segment (segStart -> segEnd).
- */
 export function eraseStrokes(
   annotations,
   segStart,
@@ -560,7 +834,6 @@ export function eraseStrokes(
   const eMaxY = Math.max(e0.y, e1.y);
   const rBase = Math.max(2, Number(radiusPt) || 16);
 
-  // Build swept circles along (e0 -> e1) for partial erasing so fast swipes leave zero gaps
   const sweepDist = distPt(e0, e1);
   const sweepSteps = Math.max(1, Math.ceil(sweepDist / Math.max(1.5, rBase * 0.35)));
   const sweepCenters = [];
@@ -582,7 +855,6 @@ export function eraseStrokes(
     const hitR = rBase + sw * 0.45;
     const bbox = computeStrokeBBox(ann.points, vw, vh);
 
-    // O(1) AABB reject
     if (
       bbox.maxX + hitR < eMinX ||
       bbox.minX - hitR > eMaxX ||
@@ -598,7 +870,7 @@ export function eraseStrokes(
       const c = toPt(dotCenter(ann.points), vw, vh);
       if (perpDistToSegment(c, e0, e1) <= hitR) {
         changed = true;
-        continue; // Deleted
+        continue;
       }
       next.push(ann);
       continue;
@@ -615,13 +887,12 @@ export function eraseStrokes(
       }
       if (hit) {
         changed = true;
-        continue; // Delete whole stroke
+        continue;
       }
       next.push(ann);
       continue;
     }
 
-    // Mode 'partial': exact geometric vector stroke splitting
     const dense = flattenStrokeToPts(ann.points, vw, vh, Boolean(ann.smoothed), Math.max(1.5, rBase * 0.25));
     let touched = false;
     for (let i = 1; i < dense.length; i++) {
@@ -650,8 +921,7 @@ export function eraseStrokes(
     let subIdx = 0;
     for (const poly of pieces) {
       const len = polylineLength(poly);
-      if (len < minDustLen) continue; // Discard microscopic dust slivers
-      // Lightly simplify flattened cut piece to keep PDF vectors compact while keeping exact endpoints
+      if (len < minDustLen) continue;
       const compact = rdpSimplifyPts(poly, 0.25);
       const normPts = compact.map((p) => toNorm(p, vw, vh));
       const pieceIsDot = isStrokeDot(normPts, vw, vh, sw);
@@ -660,7 +930,7 @@ export function eraseStrokes(
         id: subIdx === 0 ? ann.id : makeSubId(ann.id, subIdx),
         points: pieceIsDot ? [dotCenter(normPts)] : normPts,
         isDot: pieceIsDot,
-        smoothed: false, // Flattened & exact-cut endpoints stay crisp without shrinking inward
+        smoothed: false,
       });
       subIdx += 1;
     }

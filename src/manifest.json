@@ -1,16 +1,15 @@
 {
   "manifest_version": 3,
-  "name": "Paperbat Studio — PDF Reader & Editor",
-  "short_name": "Paperbat",
-  "version": "1.1.6",
-  "description": "Lightweight 60fps PDF Reader & Acrobat-style Editor modeled on Paperbat, with native Paperbat CLI tools.",
+  "name": "AlasPDF (based on Paperbat)",
+  "short_name": "AlasPDF",
+  "version": "1.2.0",
+  "description": "Standalone lightweight 60fps PDF Reader & Vector Stylus Editor for Google Chrome (based on Paperbat).",
   "permissions": [
     "tabs",
     "webRequest",
     "storage",
     "downloads",
-    "contextMenus",
-    "nativeMessaging"
+    "contextMenus"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -21,7 +20,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Paperbat Studio",
+    "default_title": "AlasPDF (based on Paperbat)",
     "default_icon": {
       "32": "icons/icon-32.png",
       "128": "icons/icon-128.png"

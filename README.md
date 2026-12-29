@@ -1,99 +1,59 @@
-# Paperbat Studio for Google Chrome
+# AlasPDF (based on Paperbat)
 
-A lightweight, 60fps PDF Reader & Acrobat-style Editor Chrome Extension (MV3) inspired by [Paperbat](https://github.com/TargetZero1/paperbat), powered by **PDF.js** (Web Worker + virtualized rendering), **pdf-lib**, and an optional zero-idle-RAM **Native Messaging Host** connected to `paperbat-cli` and Paperbat Desktop.
+A **100% standalone**, lightweight, 60fps PDF Reader & Vector Stylus Editor Chrome Extension (MV3), inspired by [Paperbat](https://github.com/TargetZero1/paperbat) and [Xournal++](https://xournalpp.github.io/).
 
-> **فارسی:** اکستنشن سبک و ۶۰ فریم نمایشگر و ویرایشگر PDF برای Google Chrome با الهام از Paperbat؛ با پشتیبانی کامل از **فارسی (RTL)** و **انگلیسی (LTR)**، ویرایشگر کامل داخل مرورگر، و اتصال اختیاری به `paperbat-cli` و اپ دسکتاپ Paperbat.
+No external desktop app, no native host, no CLI binaries, and no server required — just build and load into Google Chrome on **Linux, Windows, or macOS**.
+
+> **فارسی:** **AlasPDF (بر پایه‌ی Paperbat)** یک اکستنشن **۱۰۰٪ مستقل**، فوق‌سبک و ۶۰ فریم نمایشگر و ویرایشگر PDF برای Google Chrome است — بدون نیاز به نصب هیچ برنامه یا سرور جانبی روی سیستم‌عامل.
 
 ---
 
 ## Features / امکانات
 
-- **Smooth 60fps Virtualized Viewer** — `PDF.js` runs in a local Web Worker with `IntersectionObserver` virtualization, LRU cache (max 7 rendered pages), instant off-screen render cancellation, and GPU-composited smooth zoom.
-- **100% Offline** — Bundled `pdf.worker.min.mjs`, `cmaps/`, and `standard_fonts/`; zero external requests.
-- **Bilingual Persian & English (`فارسی` | `EN`)** — Live segmented language switcher in both the Viewer and Popup, synced across open tabs via `chrome.storage`, with Dark Studio / Light Paper themes and Night PDF invert mode.
-- **Proper Persian/RTL Rendering & Saving** — Canvas rendering strictly enforces `direction: ltr` per PDF.js specification so Persian glyphs never detach or collide, while Persian/Arabic text annotations are shaped with HarfBuzz/Skia at 4× resolution on export.
-- **Full In-Browser Editing & Stylus Vector Ink** — Select/Move, Hand Pan, Highlight/Underline/Strikeout (with floating text-selection popup), inline Text, Sticky Notes, **Xournal++-style pure-vector Freehand Draw** (cubic Bezier paths with round caps/joins, **zero-length dot bug fixed by default** via filled vector circles, **toggleable Pen Stabilizer** with Low/Medium/Strong levels, **two-mode Vector Eraser**: Area/Pixel stroke-splitting & Whole-Stroke Edge-style + hardware stylus eraser tail), Shapes (`rect`/`ellipse`/`line`/`arrow`), Redact, Stamps, Image insert (`Ctrl+V` clipboard paste), Signature Studio (Draw / Type / Photo Cutout), AcroForm inputs, Undo/Redo, and Organize Pages (drag reorder, rotate, duplicate, delete, insert blank, merge, extract).
-- **Optional Paperbat Native Pro Tools (Linux)** — Connected over chunked Chrome Native Messaging (`512 KiB` chunks bypassing the `1 MiB` limit): Compress PDF, Export to `.docx`/`.md`/`.html`, Offline OCR, AES-256 Encrypt/Unlock, Diagonal Watermark, Bates & Page Numbers, Metadata Sanitization, Extractive Summary, Print Preflight Audit, and one-click Open in Paperbat Desktop.
+- **100% Standalone & Offline** — Everything runs natively inside Chrome using **PDF.js** (Web Worker + bundled `cmaps/` & `standard_fonts/`) and **pdf-lib**. Zero external binaries, zero `nativeMessaging`, zero network requests.
+- **Zero-Lag 60fps Virtualized Scrolling** — `IntersectionObserver` viewport windowing, LRU canvas cache (max 7 pages), instant off-screen render cancellation, and GPU-composited smooth zoom.
+- **Bilingual Persian & English (`فارسی` | `EN`)** — Live segmented language switcher in both Viewer and Popup synced across tabs, Dark Studio & Light Paper themes, Night PDF invert mode, and proper LTR-isolated canvas rendering so Persian PDFs render crisply without garbled glyphs.
+- **Xournal++-Grade Vector Stylus Ink**:
+  - Pure PDF vector Bezier paths (`1 J` round caps, `1 j` round joins, cubic `c` curves — zero rasterization).
+  - **Zero-length dot bug fixed by default** — single-tap stylus dots (such as Persian letter dots) are saved as filled vector circles (`drawCircle` / closed Bezier `f`) so they render reliably in every PDF reader.
+  - **5-Level Toggleable Pen Stabilizer** — `Very Low` *(default — subtle polish that preserves fine handwriting like Persian «س» teeth)*, `Low`, `Medium`, `High`, and `Very High` *(auto-snaps straight lines, circles/ellipses, triangles, and rectangles)*.
+- **Dual-Mode Vector Eraser (`E`)** — Cute minimal eraser icon, live circular radius ring, hardware stylus eraser-tail support, single-gesture Undo, and two modes:
+  1. **Area / Pixel Vector Eraser** — Geometrically splits vector strokes cleanly at the eraser boundary (true transparency over PDF backgrounds).
+  2. **Whole-Stroke Eraser** — Deletes an entire vector stroke on contact (like Microsoft Edge PDF Reader).
+- **Xournal++-Style Select & Move Tool (`G`)** — Drag a marquee box (or click strokes) to select handwritten words, dots, shapes, text, stamps, or images together; drag to move, corner-resize, recolor, duplicate (`Ctrl+D`), nudge with arrow keys, or delete as a group.
+- **True Live Shape Previews** — Drawing Circle/Ellipse (`Shift` for perfect circle), Rectangle (`Shift` for square), Line, or Arrow renders the actual live vector shape as you drag.
+- **Standalone In-Browser Tools** — Compress PDF, Export to Word (`.docx` with RTL support) / Markdown (`.md`) / HTML (`.html`) / Plain Text (`.txt`), Diagonal Watermark (EN & FA), Bates / Headers / Page Numbers, Sanitize Metadata, Offline Extractive Summary, Print Preflight Audit (0–100), Signature Studio (Draw / Type / Photo Cutout), Organize Pages (reorder, rotate, duplicate, delete, insert blank, merge, extract), AcroForm filling, Bookmarks, and Find (`Ctrl+F`).
 
 ---
 
-## Architecture
-
-```text
-src/
-  manifest.json            MV3 manifest (strict CSP, zero inline scripts)
-  background.js            PDF navigation interceptor, context menus, CORS fallback fetch
-  popup.{html,css,js}      Compact popup with host status, theme & FA/EN switcher
-  i18n/strings.js          Symmetric Persian (fa) & English (en) locale dictionaries
-  native/bridge.js         Symmetric chunked Native Messaging client
-  icons/                   Bundled Paperbat PNG icons (32, 128, 256)
-  viewer.{html,css}        Paperbat Studio UI shell (dual theme + print isolation)
-  viewer/
-    app.js                 Main controller & keyboard shortcuts
-    virtualRenderer.js     Virtualized PDF.js Web Worker renderer
-    annotationStore.js     Normalized 0..1 state store + Undo/Redo stack
-    editorOverlay.js       Interactive SVG/DOM annotation overlay
-    pdfSaver.js            pdf-lib exporter with HarfBuzz RTL text-to-PNG
-    organizeView.js        Drag-and-drop page organizer modal
-    signatureModal.js      Draw / Type / Photo cutout signature studio
-    findController.js      Async non-blocking document search
-native-host/
-  paperbat_host.py         Python 3 stdio Native Messaging host for paperbat-cli
-  test_host.py             Integration tests (7/7 covering chunking & CLI actions)
-scripts/
-  generate-key.mjs         Generates deterministic Chrome Extension ID (public key only)
-  build.mjs                Bundles extension with esbuild into dist/
-  install-native-host.sh   Registers ~/.config/google-chrome/NativeMessagingHosts/com.paperbat.host.json
-tests/
-  unit.test.mjs            Unit, round-trip, RTL regression, and dist/ CSP tests
-```
-
----
-
-## Build & Install
-
-### Prerequisites
-- Node.js 18+ & npm
-- Python 3 (for optional Native Messaging host)
-- *(Optional, for Pro Tools)* `paperbat-cli` v1.1.6 at `~/.local/bin/paperbat-cli` and Paperbat Desktop at `/usr/bin/paperbat-desktop`
-
-### Quick Start
+## Install & Build (Any OS)
 
 ```bash
 npm install
-npm run setup
+npm run build
 ```
 
-`npm run setup` runs:
-1. `node scripts/generate-key.mjs` — computes/preserves deterministic Extension ID (`src/extension-key.json`, public key only).
-2. `node scripts/build.mjs` — builds the extension into `dist/`.
-3. `bash scripts/install-native-host.sh` — registers the Native Messaging host for Google Chrome (Linux).
-
 ### Load in Google Chrome
-
 1. Open `chrome://extensions`.
 2. Enable **Developer mode**.
 3. Click **Load unpacked** and select the `dist/` folder.
-4. *(Optional, for local `file://` PDFs)* Click **Details** on Paperbat Studio and enable **Allow access to file URLs**.
+4. *(Optional, for local `file://` PDFs)* Click **Details** on **AlasPDF (based on Paperbat)** and enable **Allow access to file URLs**.
 
 ### راهنمای سریع فارسی
-
-1. دستورهای `npm install` و سپس `npm run setup` را اجرا کنید.
-2. در Chrome آدرس `chrome://extensions` را باز کرده و **Developer mode** را روشن کنید.
-3. روی **Load unpacked** بزنید و پوشه‌ی `dist/` را انتخاب کنید.
-4. پس از هر تغییر و بیلد مجدد، روی دکمه‌ی **Reload (↻)** اکستنشن در `chrome://extensions` کلیک کنید.
+1. دستورهای `npm install` و `npm run build` را اجرا کنید.
+2. در Chrome به `chrome://extensions` بروید و **Developer mode** را روشن کنید.
+3. روی **Load unpacked** کلیک کرده و پوشه‌ی `dist/` را انتخاب کنید.
 
 ---
 
 ## Tests
 
 ```bash
-npm test          # Node unit, pdfSaver round-trip, RTL regression & MV3 dist/ checks
-npm run test:host # Python Native Messaging host integration tests
+npm test
 ```
 
 ---
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+MIT — see [LICENSE](./LICENSE). Design palette and app icons are adapted from [Paperbat](https://github.com/TargetZero1/paperbat) (MIT).
