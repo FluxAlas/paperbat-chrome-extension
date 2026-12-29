@@ -8,12 +8,27 @@ const srcDir = path.join(root, 'src');
 const distDir = path.join(root, 'dist');
 const pdfjsDir = path.join(root, 'node_modules', 'pdfjs-dist');
 
-fs.rmSync(distDir, { recursive: true, force: true });
+// IMPORTANT: Never delete `distDir` recursively!
+// Deleting the directory inode causes Google Chrome to drop unpacked extensions on restart/reload.
+// Instead, update files atomically in-place while keeping `dist/` and `manifest.json` continuously valid.
 fs.mkdirSync(path.join(distDir, 'icons'), { recursive: true });
+
+function atomicCopyFile(src, dest) {
+  const tmp = `${dest}.tmp-${process.pid}`;
+  fs.copyFileSync(src, tmp);
+  fs.renameSync(tmp, dest);
+}
+
+async function atomicBundle(opts) {
+  const finalOut = opts.outfile;
+  const tmpOut = `${finalOut}.tmp-${process.pid}`;
+  await esbuild.build({ ...opts, outfile: tmpOut });
+  fs.renameSync(tmpOut, finalOut);
+}
 
 // Bundle JS entry points with esbuild (100% standalone MV3 CSP-safe, zero eval, minified)
 await Promise.all([
-  esbuild.build({
+  atomicBundle({
     entryPoints: [path.join(srcDir, 'background.js')],
     bundle: true,
     format: 'esm',
@@ -21,7 +36,7 @@ await Promise.all([
     minify: true,
     outfile: path.join(distDir, 'background.js'),
   }),
-  esbuild.build({
+  atomicBundle({
     entryPoints: [path.join(srcDir, 'popup.js')],
     bundle: true,
     format: 'iife',
@@ -29,7 +44,7 @@ await Promise.all([
     minify: true,
     outfile: path.join(distDir, 'popup.js'),
   }),
-  esbuild.build({
+  atomicBundle({
     entryPoints: [path.join(srcDir, 'viewer', 'app.js')],
     bundle: true,
     format: 'esm',
@@ -39,9 +54,9 @@ await Promise.all([
   }),
 ]);
 
-// Copy static HTML, CSS & manifest
+// Copy static HTML, CSS & manifest atomically
 for (const file of ['manifest.json', 'popup.html', 'popup.css', 'viewer.html', 'viewer.css']) {
-  fs.copyFileSync(path.join(srcDir, file), path.join(distDir, file));
+  atomicCopyFile(path.join(srcDir, file), path.join(distDir, file));
 }
 
 // Copy PDF.js worker, cmaps, and standard_fonts for 100% offline rendering
@@ -49,17 +64,24 @@ const workerSrc = path.join(pdfjsDir, 'build', 'pdf.worker.min.mjs');
 if (!fs.existsSync(workerSrc)) {
   throw new Error(`Missing PDF.js worker at ${workerSrc}`);
 }
-fs.copyFileSync(workerSrc, path.join(distDir, 'pdf.worker.min.mjs'));
-fs.cpSync(path.join(pdfjsDir, 'cmaps'), path.join(distDir, 'cmaps'), { recursive: true });
-fs.cpSync(path.join(pdfjsDir, 'standard_fonts'), path.join(distDir, 'standard_fonts'), { recursive: true });
+atomicCopyFile(workerSrc, path.join(distDir, 'pdf.worker.min.mjs'));
+fs.cpSync(path.join(pdfjsDir, 'cmaps'), path.join(distDir, 'cmaps'), { recursive: true, force: true });
+fs.cpSync(path.join(pdfjsDir, 'standard_fonts'), path.join(distDir, 'standard_fonts'), { recursive: true, force: true });
 
 // Copy bundled icons from src/icons/ (completely self-contained)
-for (const name of ['icon-32.png', 'icon-128.png', 'icon-256.png']) {
+for (const name of ['icon-16.png', 'icon-32.png', 'icon-48.png', 'icon-128.png', 'icon-256.png']) {
   const src = path.join(srcDir, 'icons', name);
   if (!fs.existsSync(src)) {
     throw new Error(`Missing bundled icon: ${src}`);
   }
-  fs.copyFileSync(src, path.join(distDir, 'icons', name));
+  atomicCopyFile(src, path.join(distDir, 'icons', name));
 }
 
-console.log('Built standalone AlasPDF (based on Paperbat) extension -> dist/');
+// Prune any leftover *.tmp-* files
+for (const entry of fs.readdirSync(distDir)) {
+  if (entry.includes('.tmp-')) {
+    fs.rmSync(path.join(distDir, entry), { force: true });
+  }
+}
+
+console.log('Built standalone AlasPDF (based on Paperbat) extension (in-place atomic) -> dist/');

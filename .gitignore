@@ -1,6 +1,9 @@
 node_modules/
 dist/
+release/
+*.pem
 .key.pem
+*.crx
 *.tmp
 .DS_Store
 __pycache__/

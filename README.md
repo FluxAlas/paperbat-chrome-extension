@@ -27,23 +27,34 @@ No external desktop app, no native host, no CLI binaries, and no server required
 
 ---
 
-## Install & Build (Any OS)
+## Install Permanently / نصب دائمی (Any OS)
 
+### From Release Download (Recommended — No Node.js Needed)
+Download `AlasPDF-v0.1.0-alpha.1-chrome.zip` from **Releases**, extract it, and follow [INSTALL.md](./INSTALL.md):
+- **Linux:** `./install-linux.sh` → installs permanently into `~/.local/share/alaspdf/extension`
+- **macOS:** `./install-macos.sh` → installs permanently into `~/Library/Application Support/AlasPDF/extension`
+- **Windows:** `powershell -ExecutionPolicy Bypass -File .\install-windows.ps1` → installs permanently into `%LOCALAPPDATA%\AlasPDF\extension`
+
+Then open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, select the permanent folder above, and enable **Allow access to file URLs** in **Details**.
+
+### Build & Install from Source
 ```bash
 npm install
 npm run build
+npm run install:local   # Linux: installs permanently to ~/.local/share/alaspdf/extension
 ```
 
-### Load in Google Chrome
-1. Open `chrome://extensions`.
-2. Enable **Developer mode**.
-3. Click **Load unpacked** and select the `dist/` folder.
-4. *(Optional, for local `file://` PDFs)* Click **Details** on **AlasPDF (based on Paperbat)** and enable **Allow access to file URLs**.
+### Package a Release Bundle
+```bash
+npm run build
+npm run release:pack    # Builds standalone .zip, signed .crx, Web Store .zip & SHA256SUMS.txt
+```
 
 ### راهنمای سریع فارسی
-1. دستورهای `npm install` و `npm run build` را اجرا کنید.
-2. در Chrome به `chrome://extensions` بروید و **Developer mode** را روشن کنید.
-3. روی **Load unpacked** کلیک کرده و پوشه‌ی `dist/` را انتخاب کنید.
+1. فایل `AlasPDF-v0.1.0-alpha.1-chrome.zip` را از بخش Releases دانلود و اکسترکت کنید.
+2. اسکریپت نصب سیستم‌عامل خود را اجرا کنید (در لینوکس: `./install-linux.sh`) تا افزونه در پوشه‌ی دائمی (`~/.local/share/alaspdf/extension`) کپی شود.
+3. در Chrome به `chrome://extensions` بروید، **Developer mode** را روشن کنید، نسخه‌های قدیمی‌تر/تکراری را در صورت وجود **Remove** کنید و از طریق **Load unpacked** پوشه‌ی دائمی بالا را انتخاب کنید.
+4. در **Details** گزینه‌ی **Allow access to file URLs** را روشن کنید. (جزئیات کامل در [INSTALL.md](./INSTALL.md))
 
 ---
 

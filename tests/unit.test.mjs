@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -182,7 +183,15 @@ test('Built dist/ bundle is 100% standalone, rebranded to AlasPDF, and CSP-compl
   assert.equal(manifest.name, 'AlasPDF (based on Paperbat)');
   assert.equal(manifest.short_name, 'AlasPDF');
   assert.equal(manifest.permissions.includes('nativeMessaging'), false, 'Must NOT require nativeMessaging');
-  assert.equal('key' in manifest, false, 'Standalone manifest needs no pinned native-host key');
+  assert.equal(typeof manifest.key, 'string', 'Manifest must include permanent public key for stable Extension ID');
+  const pubDer = Buffer.from(manifest.key, 'base64');
+  const hex = crypto.createHash('sha256').update(pubDer).digest('hex').slice(0, 32);
+  const extId = [...hex].map((c) => String.fromCharCode('a'.charCodeAt(0) + parseInt(c, 16))).join('');
+  assert.equal(extId, 'afolfnaahenmljpglmaobbagpopjdded', 'Manifest public key must map to permanent Extension ID');
+
+  // Verify build script updates dist/ in-place (never deletes distDir out from under Chrome)
+  const buildSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'build.mjs'), 'utf8');
+  assert.doesNotMatch(buildSrc, /fs\.rmSync\(\s*distDir/, 'build.mjs must not delete dist/ recursively');
 
   for (const rel of [
     'background.js',
@@ -193,7 +202,9 @@ test('Built dist/ bundle is 100% standalone, rebranded to AlasPDF, and CSP-compl
     'viewer.js',
     'viewer.css',
     'pdf.worker.min.mjs',
+    'icons/icon-16.png',
     'icons/icon-32.png',
+    'icons/icon-48.png',
     'icons/icon-128.png',
     'icons/icon-256.png',
   ]) {
