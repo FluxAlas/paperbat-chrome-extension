@@ -14,6 +14,12 @@ import { savePdf, extractEditableStateFromPdf, isWinAnsiSafe, mapPointToPdf } fr
 import { STRINGS, t as getStrings } from '../src/i18n/strings.js';
 import { compareVersions } from '../src/versionUtils.js';
 import {
+  normalizePdfUrl,
+  isLocalPdfUrl,
+  isPdfHttpResponse,
+  TabBypassTracker,
+} from '../src/bypassManager.js';
+import {
   DEFAULT_PAGE_W,
   DEFAULT_PAGE_H,
   STABILIZER_PRESETS,
@@ -875,4 +881,58 @@ test('High-Density Ink Performance & Pinpoint 1pt Eraser: 2,000 strokes O(1) Und
   // Single Undo restores all 2,000 strokes from the multi-frame erase gesture!
   assert.equal(store.undo(), true);
   assert.equal(store.getAnnotations(pid).length, 2000);
+});
+
+test('Open in Chrome Default Viewer bypass: strictly scoped to that single PDF in that single tab', () => {
+  // URL classifiers
+  assert.equal(isLocalPdfUrl('file:///home/user/book.pdf'), true);
+  assert.equal(isLocalPdfUrl('file:///home/user/%D8%AF%D8%B1%D8%B3.PDF#page=3'), true);
+  assert.equal(isLocalPdfUrl('file:///home/user/notes.txt'), false);
+  assert.equal(isLocalPdfUrl('https://example.com/book.pdf'), false);
+
+  assert.equal(isPdfHttpResponse('https://example.com/view?id=1', 'application/pdf; charset=utf-8', 'inline'), true);
+  assert.equal(isPdfHttpResponse('https://example.com/doc.pdf', 'application/octet-stream', ''), true);
+  assert.equal(isPdfHttpResponse('https://example.com/doc.pdf', 'application/pdf', 'attachment; filename="doc.pdf"'), false);
+  assert.equal(isPdfHttpResponse('https://example.com/app.bin', 'application/octet-stream', ''), false);
+
+  const tracker = new TabBypassTracker();
+  const doc1Encoded = 'file:///tmp/%D8%B1%DB%8C%D8%A7%D8%B6%DB%8C.pdf';
+  const doc1Decoded = 'file:///tmp/ریاضی.pdf#page=2';
+  const doc2 = 'file:///tmp/other.pdf';
+
+  assert.equal(normalizePdfUrl(doc1Encoded), normalizePdfUrl(doc1Decoded));
+
+  // Bypass ONLY tab 10 for doc1
+  assert.equal(tracker.markTabBypass(10, doc1Encoded), true);
+
+  // Same tab (10) + same file (even with #page hash or decoded Persian chars) stays in Chrome Viewer
+  assert.deepEqual(tracker.checkAndConsumeIfChanged(10, doc1Decoded), { bypassed: true, mutated: false });
+
+  // Any OTHER file in another tab (11) opens in AlasPDF
+  assert.deepEqual(tracker.checkAndConsumeIfChanged(11, doc2), { bypassed: false, mutated: false });
+
+  // Even the SAME file opened in a DIFFERENT tab (12) opens in AlasPDF!
+  assert.deepEqual(tracker.checkAndConsumeIfChanged(12, doc1Encoded), { bypassed: false, mutated: false });
+
+  // Survives MV3 Service Worker sleep/wake via session storage serialization
+  const snap = tracker.serialize();
+  const restored = new TabBypassTracker();
+  restored.hydrate(snap);
+  assert.deepEqual(restored.checkAndConsumeIfChanged(10, doc1Encoded), { bypassed: true, mutated: false });
+
+  // Opening/dragging a DIFFERENT PDF (doc2) into the bypassed tab (10) clears bypass and opens doc2 in AlasPDF
+  assert.deepEqual(restored.checkAndConsumeIfChanged(10, doc2), { bypassed: false, mutated: true });
+  // And now even revisiting doc1 in tab 10 opens in AlasPDF again
+  assert.deepEqual(restored.checkAndConsumeIfChanged(10, doc1Encoded), { bypassed: false, mutated: false });
+
+  // Navigating away to a normal webpage also clears the tab's bypass immediately
+  restored.markTabBypass(20, doc1Encoded);
+  assert.equal(restored.onTabNavigated(20, 'chrome-extension://afolfnaahenmljpglmaobbagpopjdded/viewer.html'), false);
+  assert.equal(restored.onTabNavigated(20, 'https://example.com/'), true);
+  assert.deepEqual(restored.checkAndConsumeIfChanged(20, doc1Encoded), { bypassed: false, mutated: false });
+
+  // Closing the tab cleans up its entry
+  restored.markTabBypass(30, doc1Encoded);
+  assert.equal(restored.clearTab(30), true);
+  assert.deepEqual(restored.checkAndConsumeIfChanged(30, doc1Encoded), { bypassed: false, mutated: false });
 });

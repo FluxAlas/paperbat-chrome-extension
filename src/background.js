@@ -1,6 +1,13 @@
 // Standalone MV3 Service Worker for AlasPDF (based on Paperbat).
 // Zero native-host or external binary dependencies.
 
+import {
+  normalizePdfUrl,
+  isLocalPdfUrl,
+  isPdfHttpResponse,
+  TabBypassTracker,
+} from './bypassManager.js';
+
 const DEFAULT_SETTINGS = {
   enabled: true,
   theme: 'dark',
@@ -9,8 +16,57 @@ const DEFAULT_SETTINGS = {
   lowEndMode: false,
 };
 
-const bypassedUrls = new Map();
-const BYPASS_TTL_MS = 30_000;
+const SESSION_BYPASS_KEY = 'alaspdf_tab_bypasses';
+const REDIRECT_DEDUPE_MS = 1200;
+
+const bypassTracker = new TabBypassTracker();
+const recentRedirects = new Map(); // tabId -> { url, ts }
+let bypassHydrated = false;
+let bypassHydratePromise = null;
+
+async function ensureBypassHydrated() {
+  if (bypassHydrated) return;
+  if (!chrome.storage?.session) {
+    bypassHydrated = true;
+    return;
+  }
+  if (!bypassHydratePromise) {
+    bypassHydratePromise = chrome.storage.session
+      .get({ [SESSION_BYPASS_KEY]: {} })
+      .then((res) => {
+        bypassTracker.hydrate(res?.[SESSION_BYPASS_KEY]);
+        bypassHydrated = true;
+      })
+      .catch(() => {
+        bypassHydrated = true;
+      });
+  }
+  await bypassHydratePromise;
+}
+
+async function persistBypassState() {
+  if (!chrome.storage?.session) return;
+  try {
+    await chrome.storage.session.set({ [SESSION_BYPASS_KEY]: bypassTracker.serialize() });
+  } catch {
+    // Non-fatal
+  }
+}
+
+function wasJustRedirected(tabId, url) {
+  const rec = recentRedirects.get(tabId);
+  if (!rec) return false;
+  const now = Date.now();
+  if (now - rec.ts > REDIRECT_DEDUPE_MS) {
+    recentRedirects.delete(tabId);
+    return false;
+  }
+  return rec.url === normalizePdfUrl(url);
+}
+
+function markRedirected(tabId, url) {
+  recentRedirects.set(tabId, { url: normalizePdfUrl(url), ts: Date.now() });
+}
 
 function bytesToBase64(bytes) {
   const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -20,23 +76,6 @@ function bytesToBase64(bytes) {
     binary += String.fromCharCode(...arr.subarray(i, i + blockSize));
   }
   return btoa(binary);
-}
-
-function cleanupBypass() {
-  const now = Date.now();
-  for (const [url, exp] of bypassedUrls) {
-    if (exp <= now) bypassedUrls.delete(url);
-  }
-}
-
-function isBypassed(url) {
-  cleanupBypass();
-  return bypassedUrls.has(url);
-}
-
-function markBypassed(url) {
-  cleanupBypass();
-  bypassedUrls.set(url, Date.now() + BYPASS_TTL_MS);
 }
 
 function getHeader(headers, name) {
@@ -64,6 +103,26 @@ function isExtensionOrSpecialUrl(url) {
 async function getSettings() {
   const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
   return { ...DEFAULT_SETTINGS, ...stored };
+}
+
+async function maybeRedirectTabToViewer(tabId, url) {
+  if (typeof tabId !== 'number' || tabId < 0 || !url) return;
+  if (wasJustRedirected(tabId, url)) return;
+
+  const [settings] = await Promise.all([getSettings(), ensureBypassHydrated()]);
+  if (!settings.enabled) return;
+
+  const { bypassed, mutated } = bypassTracker.checkAndConsumeIfChanged(tabId, url);
+  if (mutated) {
+    await persistBypassState();
+  }
+  if (bypassed) return;
+  if (wasJustRedirected(tabId, url)) return;
+
+  markRedirected(tabId, url);
+  chrome.tabs.update(tabId, { url: getViewerUrl(url) }).catch(() => {
+    recentRedirects.delete(tabId);
+  });
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
@@ -96,43 +155,69 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0 || isExtensionOrSpecialUrl(details.url)) return;
-    if (isBypassed(details.url)) return;
-
-    const contentType = getHeader(details.responseHeaders, 'content-type').toLowerCase().trim();
-    const contentDisposition = getHeader(details.responseHeaders, 'content-disposition').toLowerCase().trim();
-    if (!contentType.startsWith('application/pdf')) return;
-    if (contentDisposition.startsWith('attachment')) return;
-
-    getSettings().then((settings) => {
-      if (!settings.enabled || isBypassed(details.url)) return;
-      chrome.tabs.update(details.tabId, { url: getViewerUrl(details.url) }).catch(() => {});
-    });
+    const contentType = getHeader(details.responseHeaders, 'content-type');
+    const contentDisposition = getHeader(details.responseHeaders, 'content-disposition');
+    if (!isPdfHttpResponse(details.url, contentType, contentDisposition)) return;
+    maybeRedirectTabToViewer(details.tabId, details.url);
   },
   { urls: ['<all_urls>'], types: ['main_frame'] },
   ['responseHeaders']
 );
 
-// Intercept file://*.pdf navigations when "Allow access to file URLs" is enabled
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  const url = changeInfo.url;
-  if (!url || !url.startsWith('file://')) return;
-  const cleanUrl = url.split('#')[0].split('?')[0].toLowerCase();
-  if (!cleanUrl.endsWith('.pdf')) return;
-  if (isBypassed(url)) return;
+// Intercept file://*.pdf opened in brand-new tabs (e.g. from OS file manager / double-click / Downloads)
+chrome.tabs.onCreated.addListener((tab) => {
+  if (!tab || typeof tab.id !== 'number' || tab.id < 0) return;
+  const url = tab.pendingUrl || tab.url || '';
+  if (!isLocalPdfUrl(url)) return;
+  maybeRedirectTabToViewer(tab.id, url);
+});
 
-  getSettings().then((settings) => {
-    if (!settings.enabled || isBypassed(url)) return;
-    chrome.tabs.update(tabId, { url: getViewerUrl(url) }).catch(() => {});
+// Intercept file://*.pdf navigations & clear single-tab bypass whenever that tab navigates elsewhere
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const explicitUrl = changeInfo.url;
+  const candidateUrl = explicitUrl || tab?.pendingUrl || tab?.url || '';
+
+  if (explicitUrl && !explicitUrl.startsWith('chrome-extension://')) {
+    ensureBypassHydrated().then(() => {
+      if (bypassTracker.onTabNavigated(tabId, explicitUrl)) {
+        persistBypassState();
+      }
+    });
+  }
+
+  if (!isLocalPdfUrl(candidateUrl)) return;
+  if (!explicitUrl && changeInfo.status !== 'loading' && changeInfo.status !== 'complete') return;
+  maybeRedirectTabToViewer(tabId, candidateUrl);
+});
+
+// Clean up per-tab bypass state immediately when the tab closes
+chrome.tabs.onRemoved.addListener((tabId) => {
+  recentRedirects.delete(tabId);
+  ensureBypassHydrated().then(() => {
+    if (bypassTracker.clearTab(tabId)) {
+      persistBypassState();
+    }
   });
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return false;
 
   if (msg.type === 'BYPASS_URL') {
-    markBypassed(msg.url);
-    sendResponse({ ok: true });
-    return false;
+    (async () => {
+      await ensureBypassHydrated();
+      const tabId = typeof msg.tabId === 'number' ? msg.tabId : sender?.tab?.id;
+      if (typeof tabId === 'number' && tabId >= 0 && msg.url) {
+        recentRedirects.delete(tabId);
+        bypassTracker.markTabBypass(tabId, msg.url);
+        await persistBypassState();
+        sendResponse({ ok: true, navigated: true });
+        chrome.tabs.update(tabId, { url: msg.url }).catch(() => {});
+        return;
+      }
+      sendResponse({ ok: false, navigated: false });
+    })();
+    return true;
   }
 
   if (msg.type === 'FETCH_PDF') {

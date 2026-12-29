@@ -865,9 +865,18 @@ class AlasPdfViewerApp {
     document.getElementById('btn-cmd-palette').addEventListener('click', () => this._openCommandPalette());
 
     const bypass = async () => {
-      if (!this.sourceUrl) return;
-      await chrome.runtime.sendMessage({ type: 'BYPASS_URL', url: this.sourceUrl });
-      window.location.replace(this.sourceUrl);
+      if (this.sourceUrl) {
+        const resp = await chrome.runtime.sendMessage({ type: 'BYPASS_URL', url: this.sourceUrl }).catch(() => null);
+        if (!resp?.navigated) {
+          window.location.replace(this.sourceUrl);
+        }
+        return;
+      }
+      if (this.renderer.sourceBuffers.length) {
+        const blob = new Blob([this.renderer.sourceBuffers[0]], { type: 'application/pdf' });
+        const blobUrl = URL.createObjectURL(blob);
+        window.open(blobUrl, '_blank', 'noopener');
+      }
     };
     document.getElementById('btn-bypass').addEventListener('click', bypass);
     document.getElementById('btn-err-bypass').addEventListener('click', bypass);
