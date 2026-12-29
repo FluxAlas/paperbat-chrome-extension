@@ -2,7 +2,22 @@
 // Zero external binaries, zero native messaging host, zero server calls — everything runs offline inside Chrome.
 
 import { PDFDocument, PDFName, StandardFonts, degrees, rgb } from 'pdf-lib';
+import temml from 'temml';
+import { mml2omml } from 'mathml2omml';
 import { isWinAnsiSafe, defaultBrowserRenderTextToPng } from './pdfSaver.js';
+
+export function convertLatexToWordOmml(latex, displayMode = true) {
+  const clean = String(latex || '').trim();
+  if (!clean) return '';
+  try {
+    const mml = temml.renderToString(clean, { displayMode: Boolean(displayMode), xml: true, throwOnError: false });
+    const raw = mml2omml(mml);
+    if (!raw) return '';
+    return raw.replace(/\s+xmlns:m="[^"]*"/g, '');
+  } catch {
+    return '';
+  }
+}
 
 const encoder = new TextEncoder();
 
@@ -109,24 +124,82 @@ export function buildZipBytes(entries) {
 
 export function buildDocxBytes(pageTexts, title = 'Document') {
   const paragraphs = [];
-  pageTexts.forEach((pageText, idx) => {
+
+  const pushTextLine = (trimmed) => {
+    const isRtl = /[\u0600-\u06FF\u0590-\u05FF]/.test(trimmed);
+    const pPr = isRtl ? '<w:pPr><w:bidi/><w:jc w:val="right"/></w:pPr>' : '';
+    const rPr = isRtl ? '<w:rPr><w:rtl/></w:rPr>' : '';
+
+    const displayMath = trimmed.match(/^\$\$([\s\S]+)\$\$$/);
+    if (displayMath) {
+      const omml = convertLatexToWordOmml(displayMath[1], true);
+      if (omml) {
+        const inner = omml.includes('<m:oMathPara') ? omml : `<m:oMathPara>${omml}</m:oMathPara>`;
+        paragraphs.push(`<w:p>${inner}</w:p>`);
+        return;
+      }
+    }
+
+    if (/\$[^$\n]+\$/.test(trimmed)) {
+      const parts = trimmed.split(/(\$[^$\n]+\$)/g);
+      const runs = [];
+      for (const part of parts) {
+        if (!part) continue;
+        if (part.startsWith('$') && part.endsWith('$') && part.length > 2) {
+          const omml = convertLatexToWordOmml(part.slice(1, -1), false);
+          if (omml) {
+            runs.push(omml);
+            continue;
+          }
+        }
+        runs.push(`<w:r>${rPr}<w:t xml:space="preserve">${escapeXml(part)}</w:t></w:r>`);
+      }
+      paragraphs.push(`<w:p>${pPr}${runs.join('')}</w:p>`);
+      return;
+    }
+
+    paragraphs.push(`<w:p>${pPr}<w:r>${rPr}<w:t xml:space="preserve">${escapeXml(trimmed)}</w:t></w:r></w:p>`);
+  };
+
+  pageTexts.forEach((pageItem, idx) => {
     const heading = `Page ${idx + 1}`;
     paragraphs.push(
       `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>${escapeXml(heading)}</w:t></w:r></w:p>`
     );
-    const lines = String(pageText || '').split(/\r?\n/);
+
+    if (Array.isArray(pageItem)) {
+      for (const blk of pageItem) {
+        if (!blk) continue;
+        if (blk.type === 'math') {
+          const latex = String(blk.latex || blk.text || '').trim();
+          const omml = convertLatexToWordOmml(latex, true);
+          if (omml) {
+            const inner = omml.includes('<m:oMathPara') ? omml : `<m:oMathPara>${omml}</m:oMathPara>`;
+            paragraphs.push(`<w:p>${inner}</w:p>`);
+          } else if (latex) {
+            pushTextLine(`$$${latex}$$`);
+          }
+        } else {
+          const lines = String(blk.text || '').split(/\r?\n/);
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (trimmed) pushTextLine(trimmed);
+          }
+        }
+      }
+      return;
+    }
+
+    const lines = String(pageItem || '').split(/\r?\n/);
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      const isRtl = /[\u0600-\u06FF\u0590-\u05FF]/.test(trimmed);
-      const pPr = isRtl ? '<w:pPr><w:bidi/><w:jc w:val="right"/></w:pPr>' : '';
-      const rPr = isRtl ? '<w:rPr><w:rtl/></w:rPr>' : '';
-      paragraphs.push(`<w:p>${pPr}<w:r>${rPr}<w:t xml:space="preserve">${escapeXml(trimmed)}</w:t></w:r></w:p>`);
+      pushTextLine(trimmed);
     }
   });
 
   const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
   <w:body>
     ${paragraphs.join('\n    ')}
     <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>
@@ -163,8 +236,26 @@ export function buildDocxBytes(pageTexts, title = 'Document') {
 
 export function buildMarkdownBytes(pageTexts, title = 'Document') {
   const sections = [`# ${title}\n`];
-  pageTexts.forEach((txt, i) => {
-    sections.push(`## Page ${i + 1}\n\n${String(txt || '').trim()}\n`);
+  pageTexts.forEach((item, i) => {
+    if (Array.isArray(item)) {
+      const body = item
+        .map((blk) => {
+          if (!blk) return '';
+          if (blk.type === 'math') {
+            const latex = String(blk.latex || blk.text || '').trim();
+            return latex ? `$$\n${latex}\n$$` : '';
+          }
+          if (blk.type === 'heading') {
+            return `### ${String(blk.text || '').trim()}`;
+          }
+          return String(blk.text || '').trim();
+        })
+        .filter(Boolean)
+        .join('\n\n');
+      sections.push(`## Page ${i + 1}\n\n${body}\n`);
+    } else {
+      sections.push(`## Page ${i + 1}\n\n${String(item || '').trim()}\n`);
+    }
   });
   return encoder.encode(sections.join('\n'));
 }

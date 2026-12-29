@@ -86,11 +86,13 @@ function buildEraserIconOnlyCursorUrl() {
 }
 
 export class EditorOverlayManager {
-  constructor({ store, scrollContainer, getLabels, onSelectChange }) {
+  constructor({ store, scrollContainer, getLabels, onSelectChange, onEditMath, onOcrRegion }) {
     this.store = store;
     this.scrollContainer = scrollContainer;
     this.getLabels = getLabels || (() => ({}));
     this.onSelectChange = onSelectChange || (() => {});
+    this.onEditMath = onEditMath || (() => {});
+    this.onOcrRegion = onOcrRegion || (() => {});
 
     this.tool = 'select';
     this.color = '#1473e6';
@@ -112,6 +114,7 @@ export class EditorOverlayManager {
 
     this.pendingStamp = { text: 'APPROVED', color: '#16a34a' };
     this.pendingImage = null;
+    this.pendingMath = null;
 
     // Multi-object selection (Xournal++ style): { pageId, ids: Set<string> } | null
     this.selection = null;
@@ -263,6 +266,11 @@ export class EditorOverlayManager {
   setPendingImage(dataUrl, aspectRatio = 0.35, isSignature = false) {
     this.pendingImage = { dataUrl, aspectRatio, isSignature };
     this.setTool('image');
+  }
+
+  setPendingMath(mathSpec) {
+    this.pendingMath = mathSpec;
+    this.setTool('math-place');
   }
 
   setPendingStamp(text, color = '#e11d48') {
@@ -707,19 +715,30 @@ export class EditorOverlayManager {
         el.addEventListener('pointerdown', (e) => this._onAnnotDrag(e, pageId, st.overlay, el, ann));
         if (isSelected && !isMultiSelected) this._appendDeleteHandle(el, pageId, ann.id);
         domLayer.appendChild(el);
-      } else if ((ann.type === 'image' || ann.type === 'signature') && ann.dataUrl) {
+      } else if ((ann.type === 'image' || ann.type === 'signature' || ann.type === 'math') && ann.dataUrl) {
         const wrap = document.createElement('div');
         wrap.dataset.annId = ann.id;
-        wrap.className = `annot-image${isSelected ? ' selected' : ''}`;
+        const isMath = ann.type === 'math';
+        wrap.className = `annot-image${isMath ? ' annot-math' : ''}${isMath && ann.transparentBg !== false ? ' transparent-bg' : ''}${isSelected ? ' selected' : ''}`;
         wrap.style.left = `${ann.x * 100}%`;
         wrap.style.top = `${ann.y * 100}%`;
         wrap.style.width = `${ann.w * 100}%`;
         wrap.style.height = `${ann.h * 100}%`;
+        if (isMath && ann.latex) {
+          wrap.title = `${ann.latex} (Double-click to edit)`;
+        }
         const img = document.createElement('img');
         img.src = ann.dataUrl;
+        img.alt = isMath ? (ann.latex || 'Math formula') : '';
         img.draggable = false;
         wrap.appendChild(img);
         wrap.addEventListener('pointerdown', (e) => this._onAnnotDrag(e, pageId, st.overlay, wrap, ann));
+        if (isMath) {
+          wrap.addEventListener('dblclick', (e) => {
+            e.stopPropagation();
+            this.onEditMath(pageId, ann);
+          });
+        }
         if (isSelected && !isMultiSelected) {
           this._appendResizeHandle(wrap, pageId, st.overlay, ann);
           this._appendDeleteHandle(wrap, pageId, ann.id);
@@ -1189,6 +1208,36 @@ export class EditorOverlayManager {
         this.setTool('select');
         return;
       }
+      if (this.tool === 'math-place' && this.pendingMath) {
+        e.preventDefault();
+        const { vw, vh } = this._getPageDims(pageId);
+        const w = Math.max(0.05, Math.min(0.86, (this.pendingMath.widthPt || 140) / vw));
+        const h = Math.max(0.025, Math.min(0.65, (this.pendingMath.heightPt || 44) / vh));
+        const ann = this.store.addAnnotation(pageId, {
+          type: 'math',
+          x: Math.max(0, Math.min(1 - w, nx - w * 0.5)),
+          y: Math.max(0, Math.min(1 - h, ny - h * 0.5)),
+          w,
+          h,
+          latex: this.pendingMath.latex,
+          color: this.pendingMath.color || '#111827',
+          fontSize: this.pendingMath.fontSize || 20,
+          transparentBg: this.pendingMath.transparentBg !== false,
+          bgColor: this.pendingMath.bgColor || '#ffffff',
+          dataUrl: this.pendingMath.dataUrl,
+        });
+        this.pendingMath = null;
+        this.selectIds(pageId, [ann.id]);
+        this.setTool('select');
+        return;
+      }
+
+      if (this.tool === 'ocr-region') {
+        e.preventDefault();
+        this._handleOcrRegionSelect(e, pageId, state, rect, nx, ny);
+        return;
+      }
+
       if (this.tool === 'image' && this.pendingImage) {
         e.preventDefault();
         const w = this.pendingImage.isSignature ? 0.24 : 0.30;
@@ -1279,6 +1328,50 @@ export class EditorOverlayManager {
       } else {
         const hits = findAnnotationsInRect(anns, { x, y, w, h }, vw, vh);
         this.selectIds(pageId, hits);
+      }
+    };
+
+    overlay.addEventListener('pointermove', onMove);
+    overlay.addEventListener('pointerup', finish);
+    overlay.addEventListener('pointercancel', finish);
+  }
+
+  _handleOcrRegionSelect(startEvent, pageId, state, rect, startX, startY) {
+    const overlay = state.overlay;
+    overlay.setPointerCapture(startEvent.pointerId);
+    const marquee = document.createElement('div');
+    marquee.className = 'region-select-marquee ocr-region-marquee';
+    overlay.appendChild(marquee);
+
+    let endX = startX;
+    let endY = startY;
+    const update = () => {
+      marquee.style.left = `${Math.min(startX, endX) * 100}%`;
+      marquee.style.top = `${Math.min(startY, endY) * 100}%`;
+      marquee.style.width = `${Math.abs(endX - startX) * 100}%`;
+      marquee.style.height = `${Math.abs(endY - startY) * 100}%`;
+    };
+    update();
+
+    const onMove = (ev) => {
+      endX = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      endY = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+      update();
+    };
+
+    const finish = () => {
+      overlay.removeEventListener('pointermove', onMove);
+      overlay.removeEventListener('pointerup', finish);
+      overlay.removeEventListener('pointercancel', finish);
+      try { overlay.releasePointerCapture(startEvent.pointerId); } catch {}
+      marquee.remove();
+
+      const x = Math.min(startX, endX);
+      const y = Math.min(startY, endY);
+      const w = Math.abs(endX - startX);
+      const h = Math.abs(endY - startY);
+      if (w >= 0.015 && h >= 0.012) {
+        this.onOcrRegion(pageId, { x, y, w, h });
       }
     };
 

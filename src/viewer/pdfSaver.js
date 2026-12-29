@@ -654,7 +654,7 @@ export async function savePdf({
           borderWidth: 1,
           opacity: 0.95,
         });
-      } else if ((ann.type === 'image' || ann.type === 'signature') && ann.dataUrl) {
+      } else if ((ann.type === 'image' || ann.type === 'signature' || ann.type === 'math') && ann.dataUrl) {
         const { bytes, isPng } = dataUrlToBytes(ann.dataUrl);
         const embedded = isPng ? await outDoc.embedPng(bytes) : await outDoc.embedJpg(bytes);
         const box = mapRectToPdf(ann.x, ann.y, ann.w, ann.h, pw, ph, totalRot);

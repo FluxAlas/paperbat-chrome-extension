@@ -854,6 +854,77 @@ export class VirtualPageManager {
     return new Uint8Array(await blob.arrayBuffer());
   }
 
+  /**
+   * Renders a PDF page (or normalized crop rect) to raw RGBA ImageData + PNG dataUrl for Local OCR.
+   * Respects hardware `maxDim` cap so low-end PCs stay well within RAM limits.
+   */
+  async renderPageForOcr(pageIndex, { maxDim = 1400, cropNorm = null } = {}) {
+    const pageEntry = this.store.pages[pageIndex];
+    if (!pageEntry) return null;
+    const { widthPt, heightPt } = this.store.getEffectiveDimensions(pageEntry);
+
+    if (pageEntry.isBlank) {
+      const w = 800;
+      const h = Math.round(w * (heightPt / Math.max(1, widthPt)));
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      const ctx = c.getContext('2d', { alpha: false });
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      const imageData = ctx.getImageData(0, 0, w, h);
+      const dataUrl = c.toDataURL('image/png');
+      c.width = 0;
+      c.height = 0;
+      return { imageData, dataUrl, widthPt, heightPt };
+    }
+
+    const pdfPage = await this.getSourcePage(pageEntry);
+    if (!pdfPage) return null;
+    const rot = (pdfPage.rotate + pageEntry.rotation) % 360;
+    const vp1 = pdfPage.getViewport({ scale: 1, rotation: rot });
+    const targetScale = Math.max(1.2, Math.min(3.0, maxDim / Math.max(vp1.width, vp1.height)));
+    const vp = pdfPage.getViewport({ scale: targetScale, rotation: rot });
+
+    const canvas = document.createElement('canvas');
+    canvas.dir = 'ltr';
+    canvas.width = Math.max(1, Math.floor(vp.width));
+    canvas.height = Math.max(1, Math.floor(vp.height));
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.direction = 'ltr';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await pdfPage.render({ canvasContext: ctx, viewport: vp }).promise;
+
+    let imageData;
+    let dataUrl;
+    if (cropNorm && cropNorm.w > 0.005 && cropNorm.h > 0.005) {
+      const sx = Math.max(0, Math.floor(cropNorm.x * canvas.width));
+      const sy = Math.max(0, Math.floor(cropNorm.y * canvas.height));
+      const sw = Math.max(1, Math.min(canvas.width - sx, Math.ceil(cropNorm.w * canvas.width)));
+      const sh = Math.max(1, Math.min(canvas.height - sy, Math.ceil(cropNorm.h * canvas.height)));
+      const cropCanvas = document.createElement('canvas');
+      cropCanvas.width = sw;
+      cropCanvas.height = sh;
+      const cctx = cropCanvas.getContext('2d', { alpha: false });
+      cctx.fillStyle = '#ffffff';
+      cctx.fillRect(0, 0, sw, sh);
+      cctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+      imageData = cctx.getImageData(0, 0, sw, sh);
+      dataUrl = cropCanvas.toDataURL('image/png');
+      cropCanvas.width = 0;
+      cropCanvas.height = 0;
+    } else {
+      imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      dataUrl = canvas.toDataURL('image/jpeg', 0.86);
+    }
+
+    canvas.width = 0;
+    canvas.height = 0;
+    return { imageData, dataUrl, widthPt, heightPt };
+  }
+
   destroyDocs() {
     this.cancelAllTasks();
     for (const doc of this.sourceDocs) {

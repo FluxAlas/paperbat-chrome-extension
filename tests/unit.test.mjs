@@ -41,6 +41,7 @@ import {
   buildMarkdownBytes,
   buildHtmlBytes,
   buildPlainTextBytes,
+  convertLatexToWordOmml,
   generateExtractiveSummary,
   applyWatermarkPdf,
   applyBatesPdf,
@@ -48,6 +49,35 @@ import {
   compressPdfBytes,
   runPreflightAudit,
 } from '../src/viewer/localProTools.js';
+import {
+  TOOLBAR_PRESETS,
+  ACCENT_PRESETS,
+  createDefaultToolbarConfig,
+  normalizeToolbarConfig,
+  applyPresetToConfig,
+} from '../src/viewer/toolbarConfig.js';
+import {
+  normalizePersianText,
+  detectDirection,
+  sortBlocksReadingOrder,
+  looksLikeMathExpression,
+  createOcrBlock,
+  createOcrDocument,
+  ocrDocToStructuredPages,
+} from '../src/viewer/ocr/ocrSchema.js';
+import { detectHardwareProfile } from '../src/viewer/ocr/hardwareProfile.js';
+import { MODEL_PACKS } from '../src/viewer/ocr/modelStore.js';
+import {
+  preparePpocrDetTensor,
+  extractBoxesFromDbMap,
+  preparePpocrRecTensor,
+  prepareTexoMathTensor,
+} from '../src/viewer/ocr/preprocess.js';
+import { parsePaddleDict, decodeCtcGreedy } from '../src/viewer/ocr/engines/ppocrEngine.js';
+import { parseFormulaNetTokenizer, decodeFormulaNetTokens } from '../src/viewer/ocr/engines/texoEngine.js';
+import { isLocalhostEndpoint } from '../src/viewer/ocr/engines/localBridgeEngine.js';
+import { buildSearchablePdf, extractOcrStateFromPdf, encodePdfUtf16BeHex } from '../src/viewer/ocr/searchablePdfBuilder.js';
+import { latexToSvgString, latexToOmml } from '../src/viewer/mathRenderer.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TINY_PNG_DATA_URL =
@@ -1042,4 +1072,235 @@ test('PDF Annotator-style Pen Pressure Sensitivity: response curve, stabilizer, 
   assert.equal(reopened.pages[0].annotations[0].variableWidth, true);
   assert.equal(reopened.pages[0].annotations[0].pressureSensitivity, 72);
   assert.equal(typeof reopened.pages[0].annotations[0].points[0].p, 'number');
+});
+
+test('v0.2.0 Adaptive 2-Tier Studio UI, Collapsed Default Sidebars, Unified SVG Icons & 3-Layer Customization', () => {
+  const distDir = path.join(ROOT, 'dist');
+  const viewerHtml = fs.readFileSync(path.join(distDir, 'viewer.html'), 'utf8');
+  const viewerCss = fs.readFileSync(path.join(distDir, 'viewer.css'), 'utf8');
+
+  // 1) Both Left & Right sidebars MUST start collapsed by default on PDF open
+  assert.match(viewerHtml, /<aside[^>]*class="[^"]*\bleft-sidebar\b[^"]*\bcollapsed\b[^"]*"[^>]*id="left-sidebar"/i, 'Left sidebar must start collapsed by default');
+  assert.match(viewerHtml, /<aside[^>]*class="[^"]*\bright-sidebar\b[^"]*\bcollapsed\b[^"]*"[^>]*id="right-sidebar"/i, 'Right sidebar must start collapsed by default');
+
+  // 2) Adaptive 2-tier controls & popovers exist cleanly with ZERO OS emojis on toolbar chrome
+  for (const id of [
+    'btn-edit-toggle',
+    'btn-zoom-menu',
+    'btn-save-menu',
+    'btn-overflow-menu',
+    'btn-customize-toolbar',
+    'btn-active-props',
+    'quick-pen-slots',
+    'btn-tool-math',
+    'btn-tool-ocr-region',
+    'btn-ocr-menu',
+  ]) {
+    assert.match(viewerHtml, new RegExp(`id="${id}"`), `Missing upgraded toolbar element #${id}`);
+  }
+  assert.doesNotMatch(viewerHtml, /[📂✋🖍📝✍🖼🔖🔍🖨⚡💾]/u, 'Toolbar must use unified monochrome SVGs instead of OS emojis');
+  assert.match(viewerCss, /\[data-perf="low"\]\s+\.studio-popover[\s\S]*backdrop-filter:\s*none\s*!important/, 'Lite mode must disable backdrop-filter blur');
+
+  // 3) 3-Layer toolbar customization config & 5 presets
+  assert.deepEqual(Object.keys(TOOLBAR_PRESETS), ['adaptive', 'reader', 'floating', 'rail', 'classic']);
+  assert.equal(Object.keys(ACCENT_PRESETS).length, 6);
+  const def = createDefaultToolbarConfig();
+  assert.equal(def.preset, 'adaptive');
+  assert.equal(def.propsMode, 'popover');
+  assert.equal(def.quickPens, true);
+
+  const rail = applyPresetToConfig(def, 'rail');
+  assert.equal(rail.position, 'rail-start');
+  assert.equal(rail.labels, 'icons');
+
+  const classic = applyPresetToConfig(def, 'classic');
+  assert.equal(classic.propsMode, 'docked');
+  assert.equal(classic.labels, 'full');
+
+  const sanitized = normalizeToolbarConfig({ preset: 'invalid', accent: 'nope', penSlots: [] });
+  assert.equal(sanitized.preset, 'adaptive');
+  assert.equal(sanitized.accent, 'blue');
+  assert.ok(sanitized.penSlots.length >= 4);
+});
+
+test('Zero-Bloat On-Demand Local OCR Architecture: 0 MB Bundled AI Weights, Hardware Profiler, Preprocess, CTC & Texo Tokenizer', () => {
+  const distDir = path.join(ROOT, 'dist');
+  const manifest = JSON.parse(fs.readFileSync(path.join(distDir, 'manifest.json'), 'utf8'));
+
+  // 1) Manifest permissions & CSP for WASM + unlimitedStorage + separate OCR worker/Math chunk
+  assert.equal(manifest.permissions.includes('unlimitedStorage'), true);
+  assert.match(manifest.content_security_policy.extension_pages, /wasm-unsafe-eval/);
+  assert.equal(fs.existsSync(path.join(distDir, 'ocr.worker.js')), true);
+  assert.equal(fs.existsSync(path.join(distDir, 'mathRenderer.js')), true);
+  assert.equal(fs.existsSync(path.join(distDir, 'ort', 'ort-wasm-simd-threaded.mjs')), true);
+
+  // Strict ZERO-BLOAT invariant: zero .onnx, .wasm, or Vazirmatn OCR font weights bundled inside dist/
+  // (PDF.js's tiny standard_fonts/ fallback stays untouched)
+  const walkFiles = (dir) => {
+    const res = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) res.push(...walkFiles(full));
+      else res.push(full);
+    }
+    return res;
+  };
+  const distFiles = walkFiles(distDir);
+  assert.equal(distFiles.filter((f) => /\.(onnx|wasm)$/i.test(f)).length, 0, 'Must NOT bundle .onnx or .wasm AI runtimes/weights inside extension');
+  assert.equal(distFiles.filter((f) => /vazirmatn/i.test(path.basename(f))).length, 0, 'Must NOT bundle Vazirmatn OCR font (downloads on demand)');
+
+  // 2) On-demand model catalog & privacy-enforced Local Bridge
+  assert.ok(MODEL_PACKS['ort-runtime'] && MODEL_PACKS['ppocr-fa-en'] && MODEL_PACKS['texo-math']);
+  for (const pack of Object.values(MODEL_PACKS)) {
+    for (const f of pack.files) {
+      assert.ok(Array.isArray(f.urls) && f.urls.length >= 2 && f.urls[0].startsWith('https://'));
+    }
+  }
+  assert.equal(isLocalhostEndpoint('http://127.0.0.1:11434'), true);
+  assert.equal(isLocalhostEndpoint('http://localhost:8080'), true);
+  assert.equal(isLocalhostEndpoint('https://evil.example.com/api'), false);
+
+  // 3) Low-end-first Hardware Profiler
+  const lowHw = detectHardwareProfile({ lowEndMode: true, deviceMemory: 4, hardwareConcurrency: 2, hasWebGpu: false });
+  assert.equal(lowHw.tier, 'lite-cpu');
+  assert.equal(lowHw.wasmThreads, 1);
+  assert.ok(lowHw.maxImageDim <= 1280);
+
+  // 4) Persian normalizer & RTL reading-order sorter
+  const norm = normalizePersianText('مي روم به كتاب هاي عربي ١٢٣', { convertDigitsToPersian: true });
+  assert.equal(norm, 'می\u200Cروم به کتاب\u200Cهای عربی ۱۲۳');
+  assert.equal(detectDirection('سلام دنیا 2026'), 'rtl');
+  assert.equal(detectDirection('Calculus Theorem 1'), 'ltr');
+  assert.equal(looksLikeMathExpression('\\int_0^1 x^2 dx = 1/3'), true);
+  assert.equal(looksLikeMathExpression('سلام به همه دوستان'), false);
+
+  const rtlRow = sortBlocksReadingOrder([
+    createOcrBlock({ id: 'left', bbox: { x: 0.1, y: 0.2, w: 0.2, h: 0.04 }, text: 'دوم', dir: 'rtl' }),
+    createOcrBlock({ id: 'right', bbox: { x: 0.65, y: 0.2, w: 0.2, h: 0.04 }, text: 'اول', dir: 'rtl' }),
+  ], 'rtl');
+  assert.deepEqual(rtlRow.map((b) => b.id), ['right', 'left']);
+
+  // 5) Preprocessing + DBNet CCL box extractor + CTC decoder + FormulaNet tokenizer
+  const syntheticRgba = new Uint8ClampedArray(64 * 64 * 4).fill(255);
+  // Draw dark ink square in center
+  for (let y = 20; y < 44; y++) {
+    for (let x = 16; x < 48; x++) {
+      const i = (y * 64 + x) * 4;
+      syntheticRgba[i] = 15; syntheticRgba[i + 1] = 15; syntheticRgba[i + 2] = 15;
+    }
+  }
+  const detPrep = preparePpocrDetTensor(syntheticRgba, 64, 64, 128);
+  assert.deepEqual(detPrep.dims, [1, 3, 64, 64]);
+  const probMap = new Float32Array(64 * 64);
+  for (let y = 20; y < 32; y++) for (let x = 12; x < 52; x++) probMap[y * 64 + x] = 0.92;
+  const boxes = extractBoxesFromDbMap(probMap, 64, 64);
+  assert.equal(boxes.length, 1);
+  assert.ok(boxes[0].w > 0.5 && boxes[0].h > 0.15);
+
+  const recPrep = preparePpocrRecTensor(syntheticRgba, 64, 32, { targetH: 32 });
+  assert.equal(recPrep.dims[2], 32);
+
+  const texoPrep = prepareTexoMathTensor(syntheticRgba, 64, 64, 384);
+  assert.deepEqual(texoPrep.dims, [1, 3, 384, 384]);
+  assert.equal(texoPrep.empty, false);
+
+  const blankWhite = new Uint8ClampedArray(32 * 32 * 4).fill(255);
+  assert.equal(prepareTexoMathTensor(blankWhite, 32, 32, 384).empty, true);
+
+  const charset = parsePaddleDict('ا\nب\nپ\n');
+  // Sequence: blank(0), ا(1), ا(1), blank(0), ب(2), پ(3) -> "ابپ"
+  const logits = new Float32Array([
+    0.9, 0.05, 0.02, 0.02, 0.01,
+    0.05, 0.9, 0.02, 0.02, 0.01,
+    0.05, 0.9, 0.02, 0.02, 0.01,
+    0.9, 0.05, 0.02, 0.02, 0.01,
+    0.05, 0.02, 0.9, 0.02, 0.01,
+    0.05, 0.02, 0.02, 0.9, 0.01,
+  ]);
+  const ctc = decodeCtcGreedy(logits, 6, 5, charset);
+  assert.equal(ctc.text, 'ابپ');
+  assert.ok(ctc.confidence > 0.85);
+
+  const tok = parseFormulaNetTokenizer({
+    model: { vocab: { '<s>': 0, '<pad>': 1, '</s>': 2, '<unk>': 3, '\\frac': 4, '{': 5, '\\alpha': 6, 'x': 7, '}': 8, '{2}': 9 } },
+  });
+  assert.equal(decodeFormulaNetTokens([0, 4, 5, 6, 7, 8, 9, 2], tok), '\\frac{\\alpha x}{2}');
+});
+
+test('Local OCR 3-Way Export (Markdown LaTeX, Word Native OMML, Searchable PDF) & Transparent Math-to-LaTeX Placement', async () => {
+  const ocrDoc = createOcrDocument({
+    title: 'ریاضی دهم',
+    pages: [{
+      pageIndex: 0,
+      width: 595.28,
+      height: 841.89,
+      blocks: [
+        createOcrBlock({ type: 'text', bbox: { x: 0.1, y: 0.1, w: 0.8, h: 0.04 }, text: 'قضیه فیثاغورس در ریاضیات', dir: 'rtl' }),
+        createOcrBlock({ type: 'math', bbox: { x: 0.2, y: 0.25, w: 0.6, h: 0.08 }, latex: '\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}' }),
+      ],
+    }],
+  });
+
+  // 1) Markdown with LaTeX
+  const structured = ocrDocToStructuredPages(ocrDoc);
+  const mdStr = Buffer.from(buildMarkdownBytes(structured, ocrDoc.title)).toString('utf8');
+  assert.match(mdStr, /\$\$\n\\frac\{-b \\pm \\sqrt\{b\^2 - 4ac\}\}\{2a\}\n\$\$/);
+
+  // 2) Word (.docx) with native editable OMML equations (<m:oMath>) + Persian RTL (<w:bidi/>)
+  const omml = convertLatexToWordOmml('x^2 + y^2 = r^2', true);
+  assert.match(omml, /<m:oMath/);
+  const docxBytes = buildDocxBytes(structured, ocrDoc.title);
+  const docxXml = Buffer.from(docxBytes).toString('utf8');
+  assert.match(docxXml, /xmlns:m="http:\/\/schemas\.openxmlformats\.org\/officeDocument\/2006\/math"/);
+  assert.match(docxXml, /<m:oMath/);
+  assert.match(docxXml, /<w:bidi\/>/);
+
+  // 3) Searchable PDF: invisible `3 Tr` + `/ActualText <FEFF...>` + `/AlasPDFOcr` re-editable metadata
+  const hexFa = encodePdfUtf16BeHex('سلام');
+  assert.ok(hexFa.startsWith('FEFF0633'));
+  const searchableBytes = await buildSearchablePdf({ ocrDoc });
+  const loadedOcrPdf = await PDFDocument.load(searchableBytes, { updateMetadata: false });
+  const stream = extractDecompressedPageStreams(loadedOcrPdf, 0);
+  assert.match(stream, /\b3 Tr\b/, 'Searchable PDF must render OCR text invisibly with 3 Tr');
+  assert.match(stream, /ActualText/, 'Searchable PDF must wrap text with /ActualText UTF-16BE');
+  const extractedOcr = await extractOcrStateFromPdf(searchableBytes);
+  assert.ok(extractedOcr && extractedOcr.pages[0].blocks.length === 2);
+  assert.equal(extractedOcr.pages[0].blocks[1].latex, '\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}');
+
+  // 4) Handwritten Math-to-LaTeX renderer (pure vector SVG, transparent background, custom ink color)
+  const svgOut = latexToSvgString('\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}', { color: '#1473e6' });
+  assert.match(svgOut.svg, /^<svg\b/);
+  assert.match(svgOut.svg, /background:transparent/);
+  assert.match(svgOut.svg, /#1473e6/);
+  assert.doesNotMatch(svgOut.svg, /foreignObject/i);
+  assert.match(latexToOmml('E = mc^2'), /<m:oMath/);
+
+  // 5) First-class `type: 'math'` annotation with transparentBg: true -> Eraser + Editable Save round-trip
+  const store = new AnnotationStore();
+  store.loadDocument([{ isBlank: true, sourceDocIndex: -1, sourcePageIndex: -1, widthPt: 600, heightPt: 800 }]);
+  const pid = store.pages[0].id;
+  const mathAnn = store.addAnnotation(pid, {
+    type: 'math',
+    x: 0.2,
+    y: 0.3,
+    w: 0.35,
+    h: 0.1,
+    latex: 'a^2 + b^2 = c^2',
+    color: '#111827',
+    fontSize: 22,
+    transparentBg: true,
+    dataUrl: TINY_PNG_DATA_URL,
+  });
+
+  const savedMathPdf = await savePdf({ sourcePdfBuffers: [], store, editable: true });
+  const reopenedMath = await extractEditableStateFromPdf(savedMathPdf);
+  assert.equal(reopenedMath.hasEditableState, true);
+  assert.equal(reopenedMath.pages[0].annotations[0].type, 'math');
+  assert.equal(reopenedMath.pages[0].annotations[0].transparentBg, true);
+  assert.equal(reopenedMath.pages[0].annotations[0].latex, 'a^2 + b^2 = c^2');
+
+  // Eraser can erase placed math formulas cleanly!
+  const erasedMath = eraseStrokes([mathAnn], { x: 0.35, y: 0.35 }, { x: 0.36, y: 0.35 }, 12, 'partial', 600, 800);
+  assert.equal(erasedMath.changed, true);
+  assert.equal(erasedMath.annotations.length, 0);
 });

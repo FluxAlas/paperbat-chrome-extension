@@ -8,130 +8,426 @@
   <link rel="stylesheet" href="viewer.css" />
 </head>
 <body>
-  <div id="app" class="studio-root">
+  <div id="app" class="studio-root" data-tb-preset="adaptive" data-tb-pos="top" data-tb-labels="smart" data-tb-density="compact" data-tb-props="popover" data-tb-surface="glass" data-tb-quick-pens="on" data-tb-edit-open="1" data-accent="blue">
     <!-- Hover Reveal Bar for Fullscreen Writing Mode -->
     <div class="focus-hover-zone" id="focus-hover-zone" aria-label="Show toolbar">
       <div class="focus-edge-hint" aria-hidden="true"></div>
       <div class="focus-restore-bar" id="focus-restore-bar">
-        <button type="button" class="focus-bar-btn primary" id="btn-exit-focus">⌄ <span id="lbl-exit-focus">Show Toolbar</span></button>
+        <button type="button" class="focus-bar-btn primary" id="btn-exit-focus">
+          <svg class="tool-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          <span id="lbl-exit-focus">Show Toolbar</span>
+        </button>
         <span class="divider"></span>
-        <button type="button" class="focus-bar-btn" id="btn-focus-draw" data-focus-tool="draw" title="Draw (D)">✎</button>
-        <button type="button" class="focus-bar-btn" id="btn-focus-highlight" data-focus-tool="highlight" title="Highlight (U)">🖍</button>
+        <button type="button" class="focus-bar-btn" id="btn-focus-draw" data-focus-tool="draw" title="Draw (D)">
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+        </button>
+        <button type="button" class="focus-bar-btn" id="btn-focus-highlight" data-focus-tool="highlight" title="Highlight (U)">
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>
+        </button>
         <button type="button" class="focus-bar-btn" id="btn-focus-eraser" data-focus-tool="eraser" title="Eraser (E)">
-          <svg class="tool-svg eraser-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M14.7 4.3a2.4 2.4 0 0 1 3.4 0l2.6 2.6a2.4 2.4 0 0 1 0 3.4l-7.9 7.9a2 2 0 0 1-1.4.6H7.6a2 2 0 0 1-1.4-.6l-2.9-2.9a2.4 2.4 0 0 1 0-3.4l7.4-7.6z" fill="#f472b6" fill-opacity="0.34" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
-            <path d="M9.6 9.4l6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-            <path d="M13 18.8h7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          <svg class="tool-svg eraser-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M14.7 4.3a2.4 2.4 0 0 1 3.4 0l2.6 2.6a2.4 2.4 0 0 1 0 3.4l-7.9 7.9a2 2 0 0 1-1.4.6H7.6a2 2 0 0 1-1.4-.6l-2.9-2.9a2.4 2.4 0 0 1 0-3.4l7.4-7.6z" fill="#f472b6" fill-opacity="0.34" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>
+            <path d="M9.6 9.4l6 6" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
+            <path d="M13 18.8h7.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
           </svg>
         </button>
-        <button type="button" class="focus-bar-btn" id="btn-focus-undo" title="Undo (Ctrl+Z)">↶</button>
-        <button type="button" class="focus-bar-btn" id="btn-focus-save" title="Save (Ctrl+S)">💾</button>
+        <button type="button" class="focus-bar-btn" id="btn-focus-math" title="Math LaTeX (M)">
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 5H6l6 7-6 7h12"/></svg>
+        </button>
+        <button type="button" class="focus-bar-btn" id="btn-focus-undo" title="Undo (Ctrl+Z)">
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+        </button>
+        <button type="button" class="focus-bar-btn" id="btn-focus-save" title="Save (Ctrl+S)">
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+        </button>
       </div>
     </div>
 
-    <!-- Top Studio Chrome Bar -->
-    <header class="topbar">
-      <div class="topbar-group">
-        <button type="button" class="icon-btn" id="btn-toggle-left" title="Sidebar">☰</button>
-        <div class="brand-pill">
-          <img src="icons/icon-32.png" alt="AlasPDF" width="20" height="20" />
+    <!-- Row 1: Unified Studio Header (42px, Borderless Ghost Chrome) -->
+    <header class="topbar" id="topbar">
+      <div class="topbar-group topbar-start">
+        <button type="button" class="icon-btn ghost-btn" id="btn-toggle-left" aria-label="Left sidebar" title="Toggle left sidebar">
+          <svg class="tool-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+        </button>
+        <div class="brand-pill" id="brand-open-trigger" title="Open PDF (Ctrl+O)">
+          <img src="icons/icon-32.png" alt="AlasPDF" width="19" height="19" />
           <span class="brand-title">AlasPDF</span>
         </div>
-        <button type="button" class="top-btn" id="btn-open-file" title="Ctrl+O">📂</button>
-        <span class="file-name" id="file-name">AlasPDF (based on Paperbat)</span>
-        <span class="dirty-dot hidden" id="dirty-dot" title="Unsaved">●</span>
+        <span class="divider"></span>
+        <button type="button" class="file-pill" id="file-pill" title="Open PDF (Ctrl+O)">
+          <span class="file-name" id="file-name">AlasPDF (based on Paperbat)</span>
+          <span class="dirty-dot hidden" id="dirty-dot" title="Unsaved">●</span>
+        </button>
       </div>
 
       <div class="topbar-group center-nav">
-        <button type="button" class="icon-btn" id="btn-prev-page" title="Prev">‹</button>
-        <div class="page-jump">
-          <input type="number" id="page-input" min="1" value="1" aria-label="Page" />
-          <span class="page-sep">/</span>
-          <span id="page-total">0</span>
+        <!-- Unified Page Navigation Capsule -->
+        <div class="studio-capsule nav-capsule">
+          <button type="button" class="cap-btn" id="btn-prev-page" title="Previous page">
+            <svg class="tool-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+          </button>
+          <div class="page-jump">
+            <input type="number" id="page-input" min="1" value="1" aria-label="Page" />
+            <span class="page-sep">/</span>
+            <span id="page-total">0</span>
+          </div>
+          <button type="button" class="cap-btn" id="btn-next-page" title="Next page">
+            <svg class="tool-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+          </button>
         </div>
-        <button type="button" class="icon-btn" id="btn-next-page" title="Next">›</button>
 
-        <span class="divider"></span>
-
-        <button type="button" class="icon-btn" id="btn-zoom-out" title="Ctrl+-">−</button>
-        <span class="zoom-label" id="zoom-label">100%</span>
-        <button type="button" class="icon-btn" id="btn-zoom-in" title="Ctrl+=">+</button>
-        <button type="button" class="top-btn" id="btn-fit-width">Fit W</button>
-        <button type="button" class="top-btn" id="btn-fit-page">Fit P</button>
+        <!-- Unified Zoom & Rotate Capsule with Anchored Popover -->
+        <div class="popover-anchor">
+          <div class="studio-capsule zoom-capsule">
+            <button type="button" class="cap-btn" id="btn-zoom-out" title="Zoom out (Ctrl+-)">
+              <svg class="tool-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
+            <button type="button" class="cap-label-btn" id="btn-zoom-menu" aria-haspopup="true" aria-expanded="false" title="Zoom presets &amp; page rotation">
+              <span class="zoom-label" id="zoom-label">100%</span>
+              <svg class="caret-svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <button type="button" class="cap-btn" id="btn-zoom-in" title="Zoom in (Ctrl+=)">
+              <svg class="tool-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
+          </div>
+          <div class="studio-popover hidden" id="zoom-popover" role="menu">
+            <div class="pop-row">
+              <button type="button" class="pop-chip" id="btn-fit-width">Fit Width</button>
+              <button type="button" class="pop-chip" id="btn-fit-page">Fit Page</button>
+            </div>
+            <div class="pop-sep"></div>
+            <div class="pop-grid-3">
+              <button type="button" class="pop-chip" data-zoom-preset="0.75">75%</button>
+              <button type="button" class="pop-chip" data-zoom-preset="1.0">100%</button>
+              <button type="button" class="pop-chip" data-zoom-preset="1.25">125%</button>
+              <button type="button" class="pop-chip" data-zoom-preset="1.5">150%</button>
+              <button type="button" class="pop-chip" data-zoom-preset="2.0">200%</button>
+              <button type="button" class="pop-chip" data-zoom-preset="2.5">250%</button>
+            </div>
+            <div class="pop-sep"></div>
+            <div class="pop-row">
+              <button type="button" class="pop-item" id="btn-rot-ccw" title="Rotate 90° CCW">
+                <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+                <span>90° CCW</span>
+              </button>
+              <button type="button" class="pop-item" id="btn-rot-cw" title="Rotate 90° CW">
+                <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+                <span>90° CW</span>
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
 
-      <div class="topbar-group">
-        <button type="button" class="top-btn perf-toggle" id="btn-low-end" aria-pressed="false" title="Low-End Mode (Pre-2012 PCs)">⚡ <span id="lbl-low-end">Lite</span></button>
-        <button type="button" class="icon-btn" id="btn-focus-mode" aria-pressed="false" title="Fullscreen Writing Mode (F)">
-          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M4 9V5a1 1 0 0 1 1-1h4M20 9V5a1 1 0 0 0-1-1h-4M4 15v4a1 1 0 0 0 1 1h4M20 15v4a1 1 0 0 1-1 1h-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </button>
-        <button type="button" class="icon-btn" id="btn-find" title="Ctrl+F">🔍</button>
-        <button type="button" class="icon-btn" id="btn-invert" title="Night PDF">◐</button>
-        <button type="button" class="icon-btn" id="btn-theme" title="Theme">☀</button>
-        <div class="lang-switch" id="lang-switch" role="group" aria-label="Language">
-          <button type="button" class="lang-opt active" data-lang="en">EN</button>
-          <button type="button" class="lang-opt" data-lang="fa">فارسی</button>
+      <div class="topbar-group topbar-end">
+        <!-- Dynamic Pinned Quick-Action Slot (populated according to toolbarConfig.pinnedTopbar) -->
+        <div class="topbar-pinned-slot" id="topbar-pinned-slot">
+          <button type="button" class="icon-btn ghost-btn" id="btn-find" data-pin="find" data-kbd="Ctrl+F" title="Find in document (Ctrl+F)">
+            <svg class="tool-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          </button>
+          <button type="button" class="icon-btn ghost-btn" id="btn-focus-mode" data-pin="focus-mode" data-kbd="F" aria-pressed="false" title="Fullscreen Writing Mode (F)">
+            <svg class="tool-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V5a1 1 0 0 1 1-1h4M20 9V5a1 1 0 0 0-1-1h-4M4 15v4a1 1 0 0 0 1 1h4M20 15v4a1 1 0 0 1-1 1h-4"/></svg>
+          </button>
         </div>
-        <button type="button" class="top-btn" id="btn-print" title="Ctrl+P">🖨</button>
-        <button type="button" class="primary-top-btn" id="btn-save" title="Save editable PDF in place (Ctrl+S)">Save</button>
-        <button type="button" class="top-btn" id="btn-save-copy" title="Save as new flattened PDF file (Ctrl+Shift+S)">Save Copy</button>
-        <button type="button" class="icon-btn" id="btn-cmd-palette" title="Ctrl+K">⌘</button>
-        <button type="button" class="icon-btn" id="btn-bypass" title="Chrome Viewer">↗</button>
-        <button type="button" class="icon-btn" id="btn-toggle-right" title="Right Panel">◨</button>
+
+        <!-- Edit / Annotate Pill Toggle -->
+        <button type="button" class="edit-pill-btn active" id="btn-edit-toggle" aria-pressed="true" title="Show / hide editing toolbar">
+          <svg class="tool-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          <span data-i18n="tools.edit">Edit</span>
+        </button>
+
+        <!-- Primary Save Split Button (Save Editable Ctrl+S + Caret for Save Copy & Print) -->
+        <div class="popover-anchor">
+          <div class="split-btn save-split">
+            <button type="button" class="primary-top-btn save-main" id="btn-save" title="Save editable PDF in place (Ctrl+S)">Save</button>
+            <button type="button" class="primary-top-btn save-caret" id="btn-save-menu" aria-haspopup="true" aria-expanded="false" title="More save options">
+              <svg class="caret-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+          </div>
+          <div class="studio-popover align-end hidden" id="save-popover" role="menu">
+            <button type="button" class="pop-item" id="btn-save-copy" data-pin="save-copy" title="Save as brand-new flattened PDF (Ctrl+Shift+S)">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              <span id="lbl-save-copy">Save Copy</span>
+              <kbd class="kbd-hint">Ctrl+Shift+S</kbd>
+            </button>
+            <button type="button" class="pop-item" id="btn-print" data-pin="print" title="Print (Ctrl+P)">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+              <span id="lbl-print">Print</span>
+              <kbd class="kbd-hint">Ctrl+P</kbd>
+            </button>
+          </div>
+        </div>
+
+        <button type="button" class="icon-btn ghost-btn" id="btn-toggle-right" aria-label="Right sidebar" title="Toggle right sidebar">
+          <svg class="tool-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
+        </button>
+
+        <!-- Overflow & Quick Settings Menu (⋯) -->
+        <div class="popover-anchor">
+          <button type="button" class="icon-btn ghost-btn overflow-trigger" id="btn-overflow-menu" aria-haspopup="true" aria-expanded="false" title="More settings &amp; options">
+            <svg class="tool-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+            <span class="lite-indicator-dot hidden" id="overflow-lite-dot" aria-hidden="true"></span>
+          </button>
+          <div class="studio-popover align-end overflow-popover hidden" id="overflow-popover" role="menu">
+            <div class="overflow-items-slot" id="overflow-items-slot">
+              <button type="button" class="pop-item" id="btn-open-file" data-pin="open-file" title="Open PDF file (Ctrl+O)">
+                <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+                <span id="lbl-open-file">Open PDF</span>
+                <kbd class="kbd-hint">Ctrl+O</kbd>
+              </button>
+              <button type="button" class="pop-item perf-toggle" id="btn-low-end" data-pin="low-end" aria-pressed="false" title="Low-End Mode (Pre-2012 PCs)">
+                <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                <span id="lbl-low-end">Lite</span>
+              </button>
+              <button type="button" class="pop-item" id="btn-theme" data-pin="theme" title="Switch dark / light theme">
+                <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+                <span id="lbl-theme">Theme</span>
+              </button>
+              <button type="button" class="pop-item" id="btn-invert" data-pin="invert" title="Night PDF mode">
+                <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor"/></svg>
+                <span id="lbl-invert">Night PDF</span>
+              </button>
+              <div class="pop-lang-row" data-pin="lang" id="lang-switch-wrap">
+                <div class="lang-switch" id="lang-switch" role="group" aria-label="Language">
+                  <button type="button" class="lang-opt active" data-lang="en">EN</button>
+                  <button type="button" class="lang-opt" data-lang="fa">فارسی</button>
+                </div>
+              </div>
+              <button type="button" class="pop-item" id="btn-cmd-palette" data-pin="cmd-palette" title="Command palette (Ctrl+K)">
+                <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
+                <span id="lbl-cmd-palette">Commands</span>
+                <kbd class="kbd-hint">Ctrl+K</kbd>
+              </button>
+              <button type="button" class="pop-item" id="btn-bypass" data-pin="bypass" title="Open in Chrome default viewer">
+                <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+                <span id="lbl-bypass">Chrome Viewer</span>
+              </button>
+            </div>
+            <div class="pop-sep"></div>
+            <button type="button" class="pop-item" id="btn-menu-ocr">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10M7 8h6M7 16h8"/></svg>
+              <span data-i18n="tools.ocr">Local OCR</span>
+            </button>
+            <button type="button" class="pop-item" id="btn-menu-math">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 5H6l6 7-6 7h12"/></svg>
+              <span data-i18n="tools.math">Math LaTeX</span>
+              <kbd class="kbd-hint">M</kbd>
+            </button>
+            <div class="pop-sep"></div>
+            <button type="button" class="pop-item" id="btn-customize-toolbar">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+              <span id="lbl-customize-toolbar">Customize Toolbar...</span>
+            </button>
+          </div>
+        </div>
       </div>
     </header>
 
-    <!-- Acrobat & Xournal++-style Editing Toolbar -->
+    <!-- Row 2: Slim Collapsible Adaptive Editing Toolbar (38px, morphs to Top / Floating / Side Rail) -->
     <nav class="editbar" id="editbar" aria-label="Editor tools">
       <div class="tool-group">
-        <button type="button" class="tool-btn active" data-tool="select" title="Select Text (V)">↖ <span data-i18n="tools.select">Text</span></button>
-        <button type="button" class="tool-btn" data-tool="select-region" id="btn-tool-select-region" title="Select Ink (G)">
-          <svg class="tool-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <rect x="3.5" y="3.5" width="14" height="14" rx="2" stroke="currentColor" stroke-width="1.9" stroke-dasharray="3.2 2.4"/>
+        <button type="button" class="tool-btn active" data-tool="select" data-tool-slot="select" data-kbd="V" title="Select Text (V)">
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 7.07 17 2.51-7.39L21 11.07z"/></svg>
+          <span class="tb-lbl" data-i18n="tools.select">Text</span>
+        </button>
+        <button type="button" class="tool-btn" data-tool="select-region" data-tool-slot="select-region" id="btn-tool-select-region" data-kbd="G" title="Select Ink (G)">
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="3.5" y="3.5" width="14" height="14" rx="2" stroke="currentColor" stroke-width="1.75" stroke-dasharray="3.2 2.4"/>
             <path d="M14 14l6.5 2.4-2.8 1.2-1.2 2.8L14 14z" fill="currentColor"/>
           </svg>
-          <span data-i18n="tools.select-region">Select Ink</span>
+          <span class="tb-lbl" data-i18n="tools.select-region">Select Ink</span>
         </button>
-        <button type="button" class="tool-btn" data-tool="hand" title="Hand (H)">✋ <span data-i18n="tools.hand">Hand</span></button>
+        <button type="button" class="tool-btn" data-tool="hand" data-tool-slot="hand" data-kbd="H" title="Hand (H)">
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-4 0v4"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>
+          <span class="tb-lbl" data-i18n="tools.hand">Hand</span>
+        </button>
       </div>
+
       <span class="divider"></span>
+
       <div class="tool-group">
-        <button type="button" class="tool-btn" data-tool="highlight" title="Highlight (U)">🖍 <span data-i18n="tools.highlight">Highlight</span></button>
-        <button type="button" class="tool-btn" data-tool="underline" title="Underline"><u>U</u> <span data-i18n="tools.underline">Underline</span></button>
-        <button type="button" class="tool-btn" data-tool="strikeout" title="Strikeout"><s>S</s> <span data-i18n="tools.strikeout">Strike</span></button>
-        <button type="button" class="tool-btn" data-tool="text" title="Add Text (T)">T <span data-i18n="tools.text">Text</span></button>
-        <button type="button" class="tool-btn" data-tool="note" title="Sticky Note (S)">📝 <span data-i18n="tools.note">Note</span></button>
-        <button type="button" class="tool-btn" data-tool="draw" title="Draw (D)">✎ <span data-i18n="tools.draw">Draw</span></button>
-        <button type="button" class="tool-btn" data-tool="eraser" id="btn-tool-eraser" title="Eraser (E)">
+        <button type="button" class="tool-btn has-indicator" data-tool="highlight" data-tool-slot="highlight" data-kbd="U" title="Highlight (U)">
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>
+          <span class="tb-lbl" data-i18n="tools.highlight">Highlight</span>
+          <span class="tool-color-bar" id="hl-color-indicator" style="background:#fde047"></span>
+        </button>
+        <button type="button" class="tool-btn" data-tool="underline" data-tool-slot="underline" title="Underline">
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4v6a6 6 0 0 0 12 0V4"/><line x1="4" y1="20" x2="20" y2="20"/></svg>
+          <span class="tb-lbl tb-lbl-secondary" data-i18n="tools.underline">Underline</span>
+        </button>
+        <button type="button" class="tool-btn" data-tool="strikeout" data-tool-slot="strikeout" title="Strikeout">
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 4H9a3 3 0 0 0-2.83 4"/><path d="M14 12a4 4 0 0 1 0 8H6"/><line x1="4" y1="12" x2="20" y2="12"/></svg>
+          <span class="tb-lbl tb-lbl-secondary" data-i18n="tools.strikeout">Strike</span>
+        </button>
+        <button type="button" class="tool-btn" data-tool="text" data-tool-slot="text" data-kbd="T" title="Add Text (T)">
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
+          <span class="tb-lbl" data-i18n="tools.text">Text</span>
+        </button>
+        <button type="button" class="tool-btn has-indicator" data-tool="draw" data-tool-slot="draw" data-kbd="D" title="Draw (D)">
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>
+          <span class="tb-lbl" data-i18n="tools.draw">Draw</span>
+          <span class="tool-color-dot" id="draw-color-indicator" style="background:#1473e6"></span>
+        </button>
+        <button type="button" class="tool-btn" data-tool="eraser" data-tool-slot="eraser" id="btn-tool-eraser" data-kbd="E" title="Eraser (E)">
           <svg class="tool-svg eraser-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M14.7 4.3a2.4 2.4 0 0 1 3.4 0l2.6 2.6a2.4 2.4 0 0 1 0 3.4l-7.9 7.9a2 2 0 0 1-1.4.6H7.6a2 2 0 0 1-1.4-.6l-2.9-2.9a2.4 2.4 0 0 1 0-3.4l7.4-7.6z" fill="#f472b6" fill-opacity="0.34" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
-            <path d="M9.6 9.4l6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-            <path d="M13 18.8h7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <path d="M14.7 4.3a2.4 2.4 0 0 1 3.4 0l2.6 2.6a2.4 2.4 0 0 1 0 3.4l-7.9 7.9a2 2 0 0 1-1.4.6H7.6a2 2 0 0 1-1.4-.6l-2.9-2.9a2.4 2.4 0 0 1 0-3.4l7.4-7.6z" fill="#f472b6" fill-opacity="0.34" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>
+            <path d="M9.6 9.4l6 6" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
+            <path d="M13 18.8h7.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
           </svg>
-          <span data-i18n="tools.eraser">Eraser</span>
+          <span class="tb-lbl" data-i18n="tools.eraser">Eraser</span>
         </button>
       </div>
+
       <span class="divider"></span>
+
+      <!-- AI Math-to-LaTeX & On-Demand Local OCR Group -->
       <div class="tool-group">
-        <button type="button" class="tool-btn" data-tool="rect" id="btn-tool-rect" title="Rectangle">▭</button>
-        <button type="button" class="tool-btn" data-tool="ellipse" id="btn-tool-ellipse" title="Circle / Ellipse">◯</button>
-        <button type="button" class="tool-btn" data-tool="line" id="btn-tool-line" title="Line">╱</button>
-        <button type="button" class="tool-btn" data-tool="arrow" id="btn-tool-arrow" title="Arrow">↗</button>
-        <button type="button" class="tool-btn danger-tool" data-tool="redact" title="Redact (R)">■ <span data-i18n="tools.redact">Redact</span></button>
+        <button type="button" class="tool-btn accent-subtle" id="btn-tool-math" data-tool-slot="math" data-kbd="M" title="Handwritten Math-to-LaTeX Pad (M)">
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 5H6l6 7-6 7h12"/></svg>
+          <span class="tb-lbl" data-i18n="tools.math">Math</span>
+        </button>
+        <div class="popover-anchor" data-tool-slot="ocr-region">
+          <div class="split-btn tool-split">
+            <button type="button" class="tool-btn" data-tool="ocr-region" id="btn-tool-ocr-region" data-kbd="O" title="Region OCR Snip (O)">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10M7 8h6M7 16h8"/></svg>
+              <span class="tb-lbl" data-i18n="tools.ocr">OCR</span>
+            </button>
+            <button type="button" class="tool-btn split-caret" id="btn-ocr-menu" aria-haspopup="true" aria-expanded="false" title="Local OCR Studio">
+              <svg class="caret-svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+          </div>
+          <div class="studio-popover hidden" id="ocr-popover" role="menu">
+            <button type="button" class="pop-item" id="btn-ocr-studio-open">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 8h10M7 12h10M7 16h6"/></svg>
+              <span id="lbl-ocr-studio-open">OCR Studio (Page / PDF / Images)</span>
+            </button>
+            <button type="button" class="pop-item" id="btn-ocr-models-open">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span id="lbl-ocr-models-open">Download / Manage OCR Models</span>
+            </button>
+          </div>
+        </div>
       </div>
+
       <span class="divider"></span>
+
+      <!-- Shapes, Signature & Insert Split Group -->
       <div class="tool-group">
-        <button type="button" class="tool-btn" id="btn-tool-signature">✍ <span data-i18n="tools.signature">Sign</span></button>
-        <button type="button" class="tool-btn" id="btn-tool-image">🖼 <span data-i18n="tools.image">Image</span></button>
-        <button type="button" class="tool-btn" id="btn-tool-stamp">🔖 <span data-i18n="tools.stamp">Stamp</span></button>
-        <button type="button" class="tool-btn" id="btn-tool-organize">⊞ <span data-i18n="tools.organize">Pages</span></button>
+        <div class="popover-anchor" data-tool-slot="shapes">
+          <div class="split-btn tool-split">
+            <button type="button" class="tool-btn" id="btn-shapes-primary" data-active-shape="ellipse" title="Shapes">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1.5"/><circle cx="17" cy="17" r="4.2"/><line x1="14" y1="4" x2="20" y2="10"/></svg>
+              <span class="tb-lbl tb-lbl-secondary" data-i18n="tools.shapes">Shapes</span>
+            </button>
+            <button type="button" class="tool-btn split-caret" id="btn-shapes-menu" aria-haspopup="true" aria-expanded="false" title="Choose shape">
+              <svg class="caret-svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+          </div>
+          <div class="studio-popover hidden" id="shapes-popover" role="menu">
+            <button type="button" class="pop-item tool-btn" data-tool="rect" id="btn-tool-rect" title="Rectangle">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="1.5"/></svg>
+              <span data-i18n="tools.rect">Rectangle</span>
+            </button>
+            <button type="button" class="pop-item tool-btn" data-tool="ellipse" id="btn-tool-ellipse" title="Circle / Ellipse">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/></svg>
+              <span data-i18n="tools.ellipse">Circle</span>
+            </button>
+            <button type="button" class="pop-item tool-btn" data-tool="line" id="btn-tool-line" title="Line">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="20" x2="20" y2="4"/></svg>
+              <span data-i18n="tools.line">Line</span>
+            </button>
+            <button type="button" class="pop-item tool-btn" data-tool="arrow" id="btn-tool-arrow" title="Arrow">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="19" x2="19" y2="5"/><polyline points="9 5 19 5 19 15"/></svg>
+              <span data-i18n="tools.arrow">Arrow</span>
+            </button>
+          </div>
+        </div>
+
+        <button type="button" class="tool-btn" id="btn-tool-signature" data-tool-slot="signature" title="Signature">
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 19h20"/><path d="M3 15c2-6 4.5-9 6-9s1.2 4 3 4 3-3.5 4.5-3.5c1.2 0 1.8 2.5 3.5 2.5"/></svg>
+          <span class="tb-lbl tb-lbl-secondary" data-i18n="tools.signature">Sign</span>
+        </button>
+
+        <div class="popover-anchor" data-tool-slot="insert">
+          <button type="button" class="tool-btn" id="btn-insert-menu" aria-haspopup="true" aria-expanded="false" title="Insert Note, Image, Stamp, Redact &amp; Pages">
+            <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            <span class="tb-lbl tb-lbl-secondary" data-i18n="tools.insert">Insert</span>
+            <svg class="caret-svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div class="studio-popover hidden" id="insert-popover" role="menu">
+            <button type="button" class="pop-item tool-btn" data-tool="note" title="Sticky Note (S)">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10l6-6V5a2 2 0 0 0-2-2z"/><path d="M15 21v-6h6"/></svg>
+              <span data-i18n="tools.note">Note</span>
+              <kbd class="kbd-hint">S</kbd>
+            </button>
+            <button type="button" class="pop-item" id="btn-tool-image">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
+              <span data-i18n="tools.image">Image</span>
+            </button>
+            <button type="button" class="pop-item" id="btn-tool-stamp">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 22h14"/><path d="M5 18h14v-2a3 3 0 0 0-3-3h-1.5a1.5 1.5 0 0 1-1.5-1.5V9a3 3 0 1 0-2 0v2.5A1.5 1.5 0 0 1 9.5 13H8a3 3 0 0 0-3 3z"/></svg>
+              <span data-i18n="tools.stamp">Stamp</span>
+            </button>
+            <button type="button" class="pop-item tool-btn danger-tool" data-tool="redact" title="Redact (R)">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="1.5" fill="currentColor" fill-opacity="0.35"/></svg>
+              <span data-i18n="tools.redact">Redact</span>
+              <kbd class="kbd-hint">R</kbd>
+            </button>
+            <div class="pop-sep"></div>
+            <button type="button" class="pop-item" id="btn-tool-organize">
+              <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+              <span data-i18n="tools.organize">Pages</span>
+            </button>
+          </div>
+        </div>
       </div>
+
+      <span class="divider qp-divider"></span>
+
+      <!-- Quick Pen Slots (1-click favorite pens / highlighters; right-click to save current pen) -->
+      <div class="quick-pen-slots" id="quick-pen-slots" role="group" aria-label="Quick pen slots"></div>
+
       <span class="divider"></span>
-      <div class="tool-group style-controls">
-        <input type="color" id="tool-color" value="#1473e6" title="Color" />
-        <select id="tool-stroke" title="Stroke / Pen size">
+
+      <!-- Dynamic Active-Tool Properties Capsule (triggers Anchored Popover in Adaptive mode) -->
+      <div class="tool-group active-props-group">
+        <button type="button" class="active-props-pill" id="btn-active-props" aria-haspopup="true" aria-expanded="false" title="Active tool properties">
+          <span class="props-dot" id="active-props-dot" style="background:#1473e6"></span>
+          <span class="props-summary" id="active-props-summary">2.5pt</span>
+          <svg class="caret-svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+      </div>
+
+      <div class="tool-spacer"></div>
+
+      <!-- Trailing Undo / Redo -->
+      <div class="tool-group">
+        <button type="button" class="icon-btn ghost-btn" id="btn-undo" title="Undo (Ctrl+Z)" disabled>
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+        </button>
+        <button type="button" class="icon-btn ghost-btn" id="btn-redo" title="Redo (Ctrl+Y)" disabled>
+          <svg class="tool-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"/></svg>
+        </button>
+      </div>
+    </nav>
+
+    <!-- Contextual Tool Properties (Anchored Frosted Popover in Adaptive mode · Docked Row 3 in Classic mode) -->
+    <div class="ink-subbar hidden" id="ink-subbar">
+      <div class="subbar-group hidden" id="draw-subcontrols">
+        <span class="subbar-label" id="lbl-ink-colors">Ink:</span>
+        <div class="swatch-row" id="ink-swatches">
+          <button type="button" class="ink-swatch" data-ink-color="#111827" style="background:#111827" aria-label="Black"></button>
+          <button type="button" class="ink-swatch active" data-ink-color="#1473e6" style="background:#1473e6" aria-label="Blue"></button>
+          <button type="button" class="ink-swatch" data-ink-color="#e11d48" style="background:#e11d48" aria-label="Red"></button>
+          <button type="button" class="ink-swatch" data-ink-color="#16a34a" style="background:#16a34a" aria-label="Green"></button>
+          <button type="button" class="ink-swatch" data-ink-color="#d97706" style="background:#d97706" aria-label="Amber"></button>
+          <input type="color" id="tool-color" value="#1473e6" class="mini-color" title="Color" />
+        </div>
+        <span class="divider"></span>
+        <span class="subbar-label" id="lbl-pen-size">Width:</span>
+        <input type="range" id="draw-width-slider" class="subbar-range" min="0.4" max="14" step="0.1" value="2.5" aria-label="Pen width" />
+        <span class="range-val" id="draw-width-val">2.5pt</span>
+        <select id="tool-stroke" class="subbar-select" title="Stroke / Pen size">
           <option value="0.4">0.4pt</option>
           <option value="0.6">0.6pt</option>
           <option value="0.8">0.8pt</option>
@@ -151,41 +447,9 @@
           <option value="12">12pt</option>
           <option value="14">14pt</option>
         </select>
-        <select id="tool-font-size" title="Font Size">
-          <option value="12">12pt</option>
-          <option value="15" selected>15pt</option>
-          <option value="18">18pt</option>
-          <option value="24">24pt</option>
-          <option value="32">32pt</option>
-        </select>
-      </div>
-      <span class="divider"></span>
-      <div class="tool-group">
-        <button type="button" class="icon-btn" id="btn-undo" title="Ctrl+Z" disabled>↶</button>
-        <button type="button" class="icon-btn" id="btn-redo" title="Ctrl+Y" disabled>↷</button>
-        <button type="button" class="icon-btn" id="btn-rot-ccw" title="Rotate CCW">⟲</button>
-        <button type="button" class="icon-btn" id="btn-rot-cw" title="Rotate CW">⟳</button>
-      </div>
-    </nav>
-
-    <!-- Contextual Pen Stabilizer, Freehand Highlighter & Dual-Mode Eraser Sub-Bar -->
-    <div class="ink-subbar hidden" id="ink-subbar">
-      <div class="subbar-group hidden" id="draw-subcontrols">
-        <span class="subbar-label" id="lbl-ink-colors">Ink:</span>
-        <div class="swatch-row" id="ink-swatches">
-          <button type="button" class="ink-swatch" data-ink-color="#111827" style="background:#111827" aria-label="Black"></button>
-          <button type="button" class="ink-swatch active" data-ink-color="#1473e6" style="background:#1473e6" aria-label="Blue"></button>
-          <button type="button" class="ink-swatch" data-ink-color="#e11d48" style="background:#e11d48" aria-label="Red"></button>
-          <button type="button" class="ink-swatch" data-ink-color="#16a34a" style="background:#16a34a" aria-label="Green"></button>
-          <button type="button" class="ink-swatch" data-ink-color="#d97706" style="background:#d97706" aria-label="Amber"></button>
-        </div>
-        <span class="divider"></span>
-        <span class="subbar-label" id="lbl-pen-size">Width:</span>
-        <input type="range" id="draw-width-slider" class="subbar-range" min="0.4" max="14" step="0.1" value="2.5" aria-label="Pen width" />
-        <span class="range-val" id="draw-width-val">2.5pt</span>
         <span class="divider"></span>
         <button type="button" class="stab-toggle active" id="btn-stabilizer-toggle" aria-pressed="true">
-          <span class="stab-icon">〰</span>
+          <svg class="tool-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2 12c2.5-5 5.5-5 8 0s5.5 5 8 0 4-3 4 0"/></svg>
           <span id="lbl-stabilizer">Stabilizer</span>
           <span class="stab-pill" id="lbl-stabilizer-state">ON</span>
         </button>
@@ -198,7 +462,7 @@
         </select>
         <span class="divider"></span>
         <button type="button" class="stab-toggle active" id="btn-pressure-toggle" aria-pressed="true">
-          <span class="stab-icon">✒</span>
+          <svg class="tool-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19 7-7 3 3-7 7-3-3z"/><path d="m18 13-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/><path d="m2 2 7.586 7.586"/></svg>
           <span id="lbl-pressure">Pressure</span>
           <span class="stab-pill" id="lbl-pressure-state">ON</span>
         </button>
@@ -222,9 +486,9 @@
         <span class="divider"></span>
         <button type="button" class="top-btn" id="btn-quick-eraser">
           <svg class="tool-svg eraser-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M14.7 4.3a2.4 2.4 0 0 1 3.4 0l2.6 2.6a2.4 2.4 0 0 1 0 3.4l-7.9 7.9a2 2 0 0 1-1.4.6H7.6a2 2 0 0 1-1.4-.6l-2.9-2.9a2.4 2.4 0 0 1 0-3.4l7.4-7.6z" fill="#f472b6" fill-opacity="0.34" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
-            <path d="M9.6 9.4l6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-            <path d="M13 18.8h7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <path d="M14.7 4.3a2.4 2.4 0 0 1 3.4 0l2.6 2.6a2.4 2.4 0 0 1 0 3.4l-7.9 7.9a2 2 0 0 1-1.4.6H7.6a2 2 0 0 1-1.4-.6l-2.9-2.9a2.4 2.4 0 0 1 0-3.4l7.4-7.6z" fill="#f472b6" fill-opacity="0.34" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>
+            <path d="M9.6 9.4l6 6" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
+            <path d="M13 18.8h7.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
           </svg>
           <span data-i18n="tools.eraser">Eraser</span>
         </button>
@@ -260,9 +524,9 @@
         <span class="divider"></span>
         <button type="button" class="top-btn" id="btn-hl-quick-eraser">
           <svg class="tool-svg eraser-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M14.7 4.3a2.4 2.4 0 0 1 3.4 0l2.6 2.6a2.4 2.4 0 0 1 0 3.4l-7.9 7.9a2 2 0 0 1-1.4.6H7.6a2 2 0 0 1-1.4-.6l-2.9-2.9a2.4 2.4 0 0 1 0-3.4l7.4-7.6z" fill="#f472b6" fill-opacity="0.34" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
-            <path d="M9.6 9.4l6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-            <path d="M13 18.8h7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <path d="M14.7 4.3a2.4 2.4 0 0 1 3.4 0l2.6 2.6a2.4 2.4 0 0 1 0 3.4l-7.9 7.9a2 2 0 0 1-1.4.6H7.6a2 2 0 0 1-1.4-.6l-2.9-2.9a2.4 2.4 0 0 1 0-3.4l7.4-7.6z" fill="#f472b6" fill-opacity="0.34" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>
+            <path d="M9.6 9.4l6 6" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
+            <path d="M13 18.8h7.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
           </svg>
           <span data-i18n="tools.eraser">Eraser</span>
         </button>
@@ -293,7 +557,21 @@
           <option value="60">60pt</option>
         </select>
         <span class="divider"></span>
-        <button type="button" class="top-btn" id="btn-quick-draw">✎ <span data-i18n="tools.draw">Draw</span></button>
+        <button type="button" class="top-btn" id="btn-quick-draw">
+          <svg class="tool-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+          <span data-i18n="tools.draw">Draw</span>
+        </button>
+      </div>
+
+      <div class="subbar-group hidden" id="text-subcontrols">
+        <span class="subbar-label" id="lbl-font-size">Font:</span>
+        <select id="tool-font-size" class="subbar-select" title="Font Size">
+          <option value="12">12pt</option>
+          <option value="15" selected>15pt</option>
+          <option value="18">18pt</option>
+          <option value="24">24pt</option>
+          <option value="32">32pt</option>
+        </select>
       </div>
     </div>
 
@@ -306,10 +584,10 @@
       <button type="button" class="icon-btn" id="find-close">×</button>
     </div>
 
-    <!-- Main 3-column Studio Workspace -->
-    <div class="workspace">
-      <!-- Left Sidebar -->
-      <aside class="sidebar left-sidebar" id="left-sidebar">
+    <!-- Main 3-column Studio Workspace (Both Sidebars Collapsed by Default for Uncluttered Canvas) -->
+    <div class="workspace" id="workspace">
+      <!-- Left Sidebar (Collapsed by Default) -->
+      <aside class="sidebar left-sidebar collapsed" id="left-sidebar">
         <div class="sidebar-tabs">
           <button type="button" class="stab active" data-left-tab="thumbs" id="ltab-thumbs">Pages</button>
           <button type="button" class="stab" data-left-tab="bookmarks" id="ltab-bookmarks">Bookmarks</button>
@@ -345,7 +623,10 @@
             <img src="icons/icon-128.png" alt="AlasPDF" width="76" height="76" />
             <h1 id="welcome-title">AlasPDF (based on Paperbat)</h1>
             <p id="welcome-sub"></p>
-            <button type="button" class="btn-primary lg" id="btn-welcome-open">Open PDF</button>
+            <div class="welcome-cta-row">
+              <button type="button" class="btn-primary lg" id="btn-welcome-open">Open PDF</button>
+              <button type="button" class="btn-ghost lg" id="btn-welcome-ocr">Local OCR</button>
+            </div>
             <div class="welcome-hint" id="welcome-hint"></div>
             <div class="welcome-tip" id="welcome-tip"></div>
           </div>
@@ -356,8 +637,8 @@
         </div>
       </main>
 
-      <!-- Right Sidebar (100% Standalone Browser Tools) -->
-      <aside class="sidebar right-sidebar" id="right-sidebar">
+      <!-- Right Sidebar (Collapsed by Default) -->
+      <aside class="sidebar right-sidebar collapsed" id="right-sidebar">
         <div class="sidebar-tabs">
           <button type="button" class="stab active" data-right-tab="pro" id="rtab-pro">Tools</button>
           <button type="button" class="stab" data-right-tab="comments" id="rtab-comments">Comments</button>
@@ -365,6 +646,19 @@
         </div>
         <div class="sidebar-body">
           <div class="spane" id="rpane-pro">
+            <div class="pro-card ocr-pro-card">
+              <div class="pro-card-title" id="lbl-pro-ocr">Local OCR (FA / EN / Math)</div>
+              <div class="modal-desc" id="lbl-pro-ocr-desc"></div>
+              <div class="pro-grid-2">
+                <button type="button" class="btn-primary" id="btn-pro-ocr-studio">OCR Studio</button>
+                <button type="button" class="btn-ghost" id="btn-pro-ocr-region">Region OCR</button>
+              </div>
+              <div class="pro-grid-2">
+                <button type="button" class="btn-ghost" id="btn-pro-math-pad">Math LaTeX</button>
+                <button type="button" class="btn-ghost" id="btn-pro-ocr-models">Models</button>
+              </div>
+            </div>
+
             <div class="pro-card">
               <div class="pro-card-title" id="lbl-pro-compress">Compress PDF</div>
               <select id="pro-compress-preset" class="text-input">

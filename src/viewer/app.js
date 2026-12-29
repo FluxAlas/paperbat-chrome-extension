@@ -24,6 +24,17 @@ import {
   runPreflightAudit,
   generateExtractiveSummary,
 } from './localProTools.js';
+import {
+  loadToolbarConfig,
+  saveToolbarConfig,
+  applyToolbarConfigToDom,
+  createDefaultToolbarConfig,
+} from './toolbarConfig.js';
+import { CustomizeToolbarModal } from './customizeToolbarModal.js';
+import { OcrManager } from './ocr/ocrManager.js';
+import { OcrStudioModal } from './ocr/reviewModal.js';
+import { createOcrDocument } from './ocr/ocrSchema.js';
+import { MathPadModal } from './mathPadModal.js';
 
 const STAMP_PRESETS = [
   { text: 'APPROVED', color: '#16a34a' },
@@ -70,16 +81,25 @@ class AlasPdfViewerApp {
     this._thumbsDirty = false;
     this._commentsDirty = false;
     this._commentsTimer = null;
+    this.toolbarConfig = createDefaultToolbarConfig();
+    this._activePopover = null;
+    this._propsPopoverOpen = false;
+    this._activeShapeTool = 'ellipse';
+    this._lastScrollY = 0;
 
     this.store = new AnnotationStore();
     this.scrollContainer = document.getElementById('pdf-scroll-container');
     this.pagesContainer = document.getElementById('pdf-pages');
+
+    this.ocrManager = new OcrManager({ getLowEndMode: () => this.lowEndMode });
 
     this.overlay = new EditorOverlayManager({
       store: this.store,
       scrollContainer: this.scrollContainer,
       getLabels: () => getStrings(this.lang),
       onSelectChange: () => {},
+      onEditMath: (pageId, ann) => this.mathPadModal.open({ editTarget: { pageId, ann } }),
+      onOcrRegion: (pageId, rectNorm) => this._runRegionOcr(pageId, rectNorm),
     });
 
     this.renderer = new VirtualPageManager({
@@ -131,6 +151,57 @@ class AlasPdfViewerApp {
         this.overlay.setPendingImage(dataUrl, aspect, true);
         this._syncToolButtons('image');
       },
+    });
+
+    this.customizeModal = new CustomizeToolbarModal({
+      getConfig: () => this.toolbarConfig,
+      onChange: async (nextCfg) => {
+        this.toolbarConfig = await saveToolbarConfig(nextCfg);
+        this._applyToolbarConfig();
+      },
+      getLabels: () => getStrings(this.lang),
+      toast: (msg, kind) => this.toast(msg, kind),
+    });
+
+    this.ocrModal = new OcrStudioModal({
+      ocrManager: this.ocrManager,
+      renderer: this.renderer,
+      store: this.store,
+      getLabels: () => getStrings(this.lang),
+      getFileName: () => this.fileName,
+      getWorkingPdfBytes: () => this._getWorkingPdfBytes(),
+      triggerDownload: (b, n, m) => this._triggerDownload(b, n, m),
+      onLoadSearchablePdf: (b, n) => this.loadBytes(b, n),
+      onInsertMathLatex: (latex) => this.mathPadModal.open({ initialLatex: latex }),
+      toast: (msg, kind) => this.toast(msg, kind),
+    });
+
+    this.mathPadModal = new MathPadModal({
+      ocrManager: this.ocrManager,
+      getLabels: () => getStrings(this.lang),
+      onPlace: (mathSpec) => {
+        this.overlay.setPendingMath(mathSpec);
+        this._syncToolButtons('math-place');
+        this.toast(getStrings(this.lang).mathPad.clickToPlaceToast, 'ok');
+      },
+      onUpdateExisting: (pageId, annId, mathSpec) => {
+        const page = this.store.getPage(pageId);
+        const dims = page ? this.store.getEffectiveDimensions(page) : { widthPt: 595.28, heightPt: 841.89 };
+        this.store.updateAnnotation(pageId, annId, {
+          latex: mathSpec.latex,
+          color: mathSpec.color,
+          fontSize: mathSpec.fontSize,
+          transparentBg: mathSpec.transparentBg,
+          bgColor: mathSpec.bgColor,
+          dataUrl: mathSpec.dataUrl,
+          w: Math.max(0.05, Math.min(0.86, (mathSpec.widthPt || 140) / (dims.widthPt || 595.28))),
+          h: Math.max(0.025, Math.min(0.65, (mathSpec.heightPt || 44) / (dims.heightPt || 841.89))),
+        });
+        this.overlay.renderPage(pageId);
+        this.toast(getStrings(this.lang).mathPad.updatedToast, 'ok');
+      },
+      onOpenModels: () => this.ocrModal.open({ initialTab: 'models' }),
+      toast: (msg, kind) => this.toast(msg, kind),
     });
 
     this.store.onChange((reason, meta) => {
@@ -207,7 +278,9 @@ class AlasPdfViewerApp {
     this.overlay.setEraserMode(this.eraserMode);
     this.overlay.setEraserRadius(this.eraserSize);
 
+    this.toolbarConfig = await loadToolbarConfig();
     this._applyPerformanceMode();
+    this._applyToolbarConfig();
     this._applyThemeAndLang();
     this._syncInkControls();
     this._bindUI();
@@ -259,8 +332,144 @@ class AlasPdfViewerApp {
       btn.classList.toggle('active', this.lowEndMode);
       btn.setAttribute('aria-pressed', String(this.lowEndMode));
     }
+    const liteDot = document.getElementById('overflow-lite-dot');
+    if (liteDot) liteDot.classList.toggle('hidden', !this.lowEndMode);
+    applyToolbarConfigToDom(document.getElementById('app'), this.toolbarConfig, this.lowEndMode);
     this.renderer.setLowEndMode(this.lowEndMode);
     this.overlay.setLowEndMode(this.lowEndMode);
+  }
+
+  _applyToolbarConfig() {
+    const root = document.getElementById('app');
+    applyToolbarConfigToDom(root, this.toolbarConfig, this.lowEndMode);
+
+    const editBtn = document.getElementById('btn-edit-toggle');
+    if (editBtn) {
+      editBtn.classList.toggle('active', Boolean(this.toolbarConfig.editBarOpen));
+      editBtn.setAttribute('aria-pressed', String(Boolean(this.toolbarConfig.editBarOpen)));
+    }
+
+    // Reparent pinnable topbar actions cleanly between #topbar-pinned-slot and their menu homes
+    const pinnedSlot = document.getElementById('topbar-pinned-slot');
+    const overflowSlot = document.getElementById('overflow-items-slot');
+    const savePop = document.getElementById('save-popover');
+    if (pinnedSlot && overflowSlot && savePop) {
+      const pinnedSet = new Set(this.toolbarConfig.pinnedTopbar || []);
+      const pinNodes = document.querySelectorAll('[data-pin]');
+      pinNodes.forEach((node) => {
+        const pinId = node.dataset.pin;
+        if (pinnedSet.has(pinId)) {
+          pinnedSlot.appendChild(node);
+        } else if (pinId === 'save-copy' || pinId === 'print') {
+          savePop.appendChild(node);
+        } else {
+          overflowSlot.appendChild(node);
+        }
+      });
+    }
+
+    // Show/hide edit toolbar slots per Layer 3 config
+    const hiddenTools = new Set(this.toolbarConfig.hiddenTools || []);
+    document.querySelectorAll('[data-tool-slot]').forEach((el) => {
+      el.classList.toggle('hidden', hiddenTools.has(el.dataset.toolSlot));
+    });
+
+    this._renderQuickPenSlots();
+    this._syncToolButtons(this.overlay.tool || 'select');
+  }
+
+  _renderQuickPenSlots() {
+    const wrap = document.getElementById('quick-pen-slots');
+    if (!wrap) return;
+    wrap.textContent = '';
+    const slots = this.toolbarConfig.penSlots || [];
+    const curTool = this.overlay.tool;
+    slots.forEach((slot, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const isHl = slot.tool === 'highlight';
+      const isMatch =
+        curTool === slot.tool &&
+        (isHl
+          ? this.highlightColor.toLowerCase() === slot.color.toLowerCase() && Math.abs(this.highlightWidth - slot.width) < 1
+          : this.drawColor.toLowerCase() === slot.color.toLowerCase() && Math.abs(this.strokeWidth - slot.width) < 0.25);
+      btn.className = `quick-pen-btn${isHl ? ' is-hl' : ''}${isMatch ? ' active' : ''}`;
+      btn.title = `${slot.label} (${slot.width}pt) — Right-click to save current pen`;
+      const core = document.createElement('span');
+      core.className = 'quick-pen-core';
+      const dotSz = isHl ? 13 : Math.max(6, Math.min(14, Math.round(5 + slot.width * 1.1)));
+      core.style.width = `${dotSz}px`;
+      core.style.height = isHl ? '8px' : `${dotSz}px`;
+      core.style.background = slot.color;
+      core.style.opacity = isHl ? String(Math.max(0.55, slot.opacity)) : '1';
+      btn.appendChild(core);
+
+      btn.addEventListener('click', async () => {
+        if (isHl) {
+          this.highlightColor = slot.color;
+          this.highlightWidth = slot.width;
+          this.highlightOpacity = slot.opacity;
+          this.overlay.setHighlightColor(slot.color);
+          this.overlay.setHighlightWidth(slot.width);
+          this.overlay.setHighlightOpacity(slot.opacity);
+          this.overlay.setTool('highlight');
+          this._syncToolButtons('highlight');
+        } else {
+          this.drawColor = slot.color;
+          this.strokeWidth = slot.width;
+          this.overlay.setColor(slot.color);
+          this.overlay.setStrokeWidth(slot.width);
+          this.overlay.setTool('draw');
+          this._syncToolButtons('draw');
+        }
+        this._syncInkControls();
+        this._renderQuickPenSlots();
+      });
+
+      btn.addEventListener('contextmenu', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const isCurrentHl = this.overlay.tool === 'highlight';
+        const nextSlots = [...this.toolbarConfig.penSlots];
+        nextSlots[idx] = {
+          ...slot,
+          tool: isCurrentHl ? 'highlight' : 'draw',
+          color: isCurrentHl ? this.highlightColor : this.drawColor,
+          width: isCurrentHl ? this.highlightWidth : this.strokeWidth,
+          opacity: isCurrentHl ? this.highlightOpacity : 1.0,
+        };
+        this.toolbarConfig = await saveToolbarConfig({ ...this.toolbarConfig, penSlots: nextSlots });
+        this._renderQuickPenSlots();
+      });
+
+      wrap.appendChild(btn);
+    });
+  }
+
+  _closeAllPopovers(exceptId = null) {
+    document.querySelectorAll('.studio-popover').forEach((pop) => {
+      if (pop.id !== exceptId) pop.classList.add('hidden');
+    });
+    document.querySelectorAll('[aria-haspopup="true"]').forEach((btn) => {
+      if (exceptId && btn.dataset.controls === exceptId) return;
+      btn.setAttribute('aria-expanded', 'false');
+    });
+    if (exceptId !== 'ink-subbar' && this.toolbarConfig.propsMode === 'popover') {
+      this._propsPopoverOpen = false;
+      document.getElementById('ink-subbar')?.classList.add('hidden');
+      document.getElementById('btn-active-props')?.classList.remove('open');
+    }
+    if (!exceptId) this._activePopover = null;
+  }
+
+  _togglePopover(popoverId, triggerBtn) {
+    const pop = document.getElementById(popoverId);
+    if (!pop) return;
+    const willOpen = pop.classList.contains('hidden');
+    this._closeAllPopovers(willOpen ? popoverId : null);
+    pop.classList.toggle('hidden', !willOpen);
+    if (triggerBtn) triggerBtn.setAttribute('aria-expanded', String(willOpen));
+    this._activePopover = willOpen ? popoverId : null;
   }
 
   _applyThemeAndLang() {
@@ -281,12 +490,29 @@ class AlasPdfViewerApp {
     });
     document.getElementById('lang-switch').setAttribute('aria-label', tr.langSwitchAria);
 
-    document.getElementById('lbl-low-end').textContent = tr.lowEndLabel;
-    document.getElementById('lbl-exit-focus').textContent = tr.focusShowToolbar;
-    document.getElementById('btn-fit-width').textContent = tr.fitWidth;
-    document.getElementById('btn-fit-page').textContent = tr.fitPage;
-    document.getElementById('btn-save').textContent = tr.save;
-    document.getElementById('btn-save-copy').textContent = tr.saveCopy;
+    const setTxt = (id, val) => { const el = document.getElementById(id); if (el && val !== undefined) el.textContent = val; };
+    setTxt('lbl-low-end', tr.lowEndLabel);
+    setTxt('lbl-exit-focus', tr.focusShowToolbar);
+    setTxt('btn-fit-width', tr.fitWidth);
+    setTxt('btn-fit-page', tr.fitPage);
+    setTxt('btn-save', tr.save);
+    setTxt('lbl-save-copy', tr.saveCopy);
+    setTxt('lbl-print', tr.print);
+    setTxt('lbl-open-file', tr.openFile);
+    setTxt('lbl-theme', tr.theme);
+    setTxt('lbl-invert', tr.invert);
+    setTxt('lbl-cmd-palette', tr.commandPalette);
+    setTxt('lbl-bypass', tr.bypassChrome);
+    setTxt('lbl-customize-toolbar', tips.customizeToolbar);
+    setTxt('lbl-ocr-studio-open', tr.ocr.openStudioBtn);
+    setTxt('lbl-ocr-models-open', tr.ocr.manageModelsBtn);
+    setTxt('lbl-pro-ocr', tr.ocr.cardTitle);
+    setTxt('lbl-pro-ocr-desc', tr.ocr.cardDesc);
+    setTxt('btn-pro-ocr-studio', tr.ocr.openStudioBtn);
+    setTxt('btn-pro-ocr-region', tr.ocr.regionSnipBtn);
+    setTxt('btn-pro-math-pad', tr.tools.math);
+    setTxt('btn-pro-ocr-models', tr.ocr.manageModelsBtn);
+    setTxt('btn-welcome-ocr', tr.tools.ocr);
     document.getElementById('dirty-dot').title = tr.unsaved;
     document.getElementById('btn-err-pick').textContent = tr.openFile;
     document.getElementById('btn-err-bypass').textContent = tr.bypassChrome;
@@ -401,6 +627,16 @@ class AlasPdfViewerApp {
       'btn-tool-ellipse': tips.ellipse,
       'btn-tool-line': tips.line,
       'btn-tool-arrow': tips.arrow,
+      'btn-edit-toggle': tips.editToggle,
+      'btn-overflow-menu': tips.overflow,
+      'btn-save-menu': tips.saveMenu,
+      'btn-zoom-menu': tips.zoomMenu,
+      'btn-tool-math': tips.math,
+      'btn-tool-ocr-region': tips['ocr-region'],
+      'btn-ocr-menu': tips.ocrStudio,
+      'btn-shapes-primary': tips.shapes,
+      'btn-insert-menu': tips.insert,
+      'btn-active-props': tips.activeProps,
       'find-close': tips.close,
     };
     for (const [id, tip] of Object.entries(titleMap)) {
@@ -602,8 +838,9 @@ class AlasPdfViewerApp {
     if (!this.renderer.sourceBuffers.length) return;
     const btn = document.getElementById('btn-save');
     const copyBtn = document.getElementById('btn-save-copy');
+    const copyLbl = document.getElementById('lbl-save-copy');
     const tr = getStrings(this.lang);
-    copyBtn.textContent = tr.saving;
+    if (copyLbl) copyLbl.textContent = tr.saving;
     btn.disabled = true;
     copyBtn.disabled = true;
     try {
@@ -631,7 +868,7 @@ class AlasPdfViewerApp {
     } catch (err) {
       this.toast(err.message, 'err');
     } finally {
-      copyBtn.textContent = tr.saveCopy;
+      if (copyLbl) copyLbl.textContent = tr.saveCopy;
       btn.disabled = false;
       copyBtn.disabled = false;
     }
@@ -676,19 +913,65 @@ class AlasPdfViewerApp {
     document.querySelectorAll('[data-focus-tool]').forEach((b) => {
       b.classList.toggle('active', b.dataset.focusTool === tool);
     });
+    const isShape = ['rect', 'ellipse', 'line', 'arrow'].includes(tool);
+    if (isShape) this._activeShapeTool = tool;
+    document.getElementById('btn-shapes-primary')?.classList.toggle('active', isShape);
+
     const subbar = document.getElementById('ink-subbar');
     const drawGroup = document.getElementById('draw-subcontrols');
     const hlGroup = document.getElementById('highlight-subcontrols');
     const eraserGroup = document.getElementById('eraser-subcontrols');
-    const isDraw = tool === 'draw';
+    const textGroup = document.getElementById('text-subcontrols');
+    const isDraw = tool === 'draw' || isShape || tool === 'underline' || tool === 'strikeout';
     const isHl = tool === 'highlight';
     const isEraser = tool === 'eraser';
-    subbar.classList.toggle('hidden', !isDraw && !isHl && !isEraser);
+    const isText = tool === 'text';
+    const hasSubcontrols = isDraw || isHl || isEraser || isText;
+
     drawGroup.classList.toggle('hidden', !isDraw);
     hlGroup.classList.toggle('hidden', !isHl);
     eraserGroup.classList.toggle('hidden', !isEraser);
+    if (textGroup) textGroup.classList.toggle('hidden', !isText);
+
+    if (this.toolbarConfig.propsMode === 'docked') {
+      subbar.classList.toggle('hidden', !hasSubcontrols);
+    } else {
+      subbar.classList.toggle('hidden', !hasSubcontrols || !this._propsPopoverOpen);
+    }
+
+    const propsBtn = document.getElementById('btn-active-props');
+    if (propsBtn) {
+      propsBtn.classList.toggle('hidden', !hasSubcontrols);
+      propsBtn.classList.toggle('open', hasSubcontrols && !subbar.classList.contains('hidden'));
+    }
+
     document.getElementById('tool-color').value = isHl ? this.highlightColor : this.drawColor;
+    this._updateActivePropsSummary(tool);
+    this._renderQuickPenSlots();
     this.renderer.setSuspendTextLayer(tool !== 'select');
+  }
+
+  _updateActivePropsSummary(tool = this.overlay.tool) {
+    const dot = document.getElementById('active-props-dot');
+    const summary = document.getElementById('active-props-summary');
+    const drawInd = document.getElementById('draw-color-indicator');
+    const hlInd = document.getElementById('hl-color-indicator');
+    if (drawInd) drawInd.style.background = this.drawColor;
+    if (hlInd) hlInd.style.background = this.highlightColor;
+    if (!dot || !summary) return;
+    if (tool === 'highlight') {
+      dot.style.background = this.highlightColor;
+      summary.textContent = `${this.highlightWidth}pt · ${Math.round(this.highlightOpacity * 100)}%`;
+    } else if (tool === 'eraser') {
+      dot.style.background = this.eraserMode === 'stroke' ? '#f59e0b' : '#e11d48';
+      summary.textContent = `${this.eraserSize.toFixed(1)}pt`;
+    } else if (tool === 'text') {
+      dot.style.background = this.drawColor;
+      summary.textContent = `${this.overlay.fontSize || 15}pt`;
+    } else {
+      dot.style.background = this.drawColor;
+      summary.textContent = `${this.strokeWidth.toFixed(1)}pt`;
+    }
   }
 
   _syncInkControls() {
@@ -777,6 +1060,8 @@ class AlasPdfViewerApp {
     document.querySelectorAll('#ink-swatches .ink-swatch').forEach((sw) => {
       sw.classList.toggle('active', sw.dataset.inkColor.toLowerCase() === this.drawColor.toLowerCase());
     });
+    this._updateActivePropsSummary(this.overlay.tool);
+    this._renderQuickPenSlots();
   }
 
   _syncPressureHint() {
@@ -799,10 +1084,121 @@ class AlasPdfViewerApp {
     const fileInput = document.getElementById('file-open-input');
     const imageInput = document.getElementById('image-insert-input');
 
-    const pickFile = () => this._pickLocalPdfFile();
+    const pickFile = () => { this._closeAllPopovers(); this._pickLocalPdfFile(); };
     document.getElementById('btn-open-file').addEventListener('click', pickFile);
     document.getElementById('btn-welcome-open').addEventListener('click', pickFile);
     document.getElementById('btn-err-pick').addEventListener('click', pickFile);
+    document.getElementById('file-pill')?.addEventListener('click', pickFile);
+    document.getElementById('brand-open-trigger')?.addEventListener('click', pickFile);
+    document.getElementById('btn-welcome-ocr')?.addEventListener('click', () => this.ocrModal.open({ initialTab: 'run' }));
+
+    // Edit bar toggle pill + Anchored Popovers + Right-click Customize Toolbar
+    document.getElementById('btn-edit-toggle')?.addEventListener('click', async () => {
+      this.toolbarConfig = await saveToolbarConfig({
+        ...this.toolbarConfig,
+        editBarOpen: !this.toolbarConfig.editBarOpen,
+      });
+      this._applyToolbarConfig();
+    });
+
+    const wirePopover = (btnId, popId) => {
+      const btn = document.getElementById(btnId);
+      if (!btn) return;
+      btn.dataset.controls = popId;
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._togglePopover(popId, btn);
+      });
+    };
+    wirePopover('btn-zoom-menu', 'zoom-popover');
+    wirePopover('btn-save-menu', 'save-popover');
+    wirePopover('btn-overflow-menu', 'overflow-popover');
+    wirePopover('btn-ocr-menu', 'ocr-popover');
+    wirePopover('btn-shapes-menu', 'shapes-popover');
+    wirePopover('btn-insert-menu', 'insert-popover');
+
+    document.getElementById('btn-active-props')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (this.toolbarConfig.propsMode === 'docked') {
+        const sub = document.getElementById('ink-subbar');
+        sub?.classList.toggle('hidden');
+        return;
+      }
+      this._propsPopoverOpen = !this._propsPopoverOpen;
+      if (this._propsPopoverOpen) this._closeAllPopovers('ink-subbar');
+      this._syncToolButtons(this.overlay.tool);
+    });
+
+    document.querySelectorAll('[data-zoom-preset]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const z = Number(b.dataset.zoomPreset) || 1;
+        this.renderer.setScale(z);
+        this._updateZoomLabel();
+        this._closeAllPopovers();
+      });
+    });
+
+    document.getElementById('btn-shapes-primary')?.addEventListener('click', () => {
+      this.overlay.setTool(this._activeShapeTool || 'ellipse');
+      this._syncToolButtons(this._activeShapeTool || 'ellipse');
+      this._closeAllPopovers();
+    });
+
+    document.getElementById('btn-customize-toolbar')?.addEventListener('click', () => {
+      this._closeAllPopovers();
+      this.customizeModal.open();
+    });
+
+    const openMathPad = () => {
+      this._closeAllPopovers();
+      this.mathPadModal.open();
+    };
+    document.getElementById('btn-tool-math')?.addEventListener('click', openMathPad);
+    document.getElementById('btn-menu-math')?.addEventListener('click', openMathPad);
+    document.getElementById('btn-pro-math-pad')?.addEventListener('click', openMathPad);
+    document.getElementById('btn-focus-math')?.addEventListener('click', openMathPad);
+
+    const openOcrStudio = (tab = 'run') => {
+      this._closeAllPopovers();
+      this.ocrModal.open({ initialTab: tab });
+    };
+    document.getElementById('btn-menu-ocr')?.addEventListener('click', () => openOcrStudio('run'));
+    document.getElementById('btn-ocr-studio-open')?.addEventListener('click', () => openOcrStudio('run'));
+    document.getElementById('btn-ocr-models-open')?.addEventListener('click', () => openOcrStudio('models'));
+    document.getElementById('btn-pro-ocr-studio')?.addEventListener('click', () => openOcrStudio('run'));
+    document.getElementById('btn-pro-ocr-models')?.addEventListener('click', () => openOcrStudio('models'));
+    document.getElementById('btn-pro-ocr-region')?.addEventListener('click', () => {
+      this.overlay.setTool('ocr-region');
+      this._syncToolButtons('ocr-region');
+    });
+
+    // Right-click on chrome opens Customize Toolbar
+    for (const barId of ['topbar', 'editbar']) {
+      document.getElementById(barId)?.addEventListener('contextmenu', (e) => {
+        if (e.target.closest('#quick-pen-slots') || e.target.closest('input')) return;
+        e.preventDefault();
+        this.customizeModal.open();
+      });
+    }
+
+    // Close popovers when clicking outside
+    document.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('.popover-anchor') || e.target.closest('#ink-subbar') || e.target.closest('#btn-active-props')) return;
+      this._closeAllPopovers();
+    });
+
+    // Optional Auto-Hide editbar on scroll down (Layer 2 setting)
+    this.scrollContainer.addEventListener('scroll', () => {
+      if (!this.toolbarConfig.autoHide) return;
+      const curY = this.scrollContainer.scrollTop;
+      const root = document.getElementById('app');
+      if (curY > this._lastScrollY + 28 && curY > 80) {
+        root.classList.add('scroll-hide-bars');
+      } else if (curY < this._lastScrollY - 12 || curY <= 40) {
+        root.classList.remove('scroll-hide-bars');
+      }
+      this._lastScrollY = curY;
+    }, { passive: true });
 
     fileInput.addEventListener('change', async () => {
       const f = fileInput.files?.[0];
@@ -820,13 +1216,15 @@ class AlasPdfViewerApp {
       imageInput.value = '';
     });
 
-    // Sidebars
-    document.getElementById('btn-toggle-left').addEventListener('click', () => {
+    // Sidebars (collapsed by default on open; toggle button mirrors open state cleanly)
+    document.getElementById('btn-toggle-left').addEventListener('click', (e) => {
       const collapsed = document.getElementById('left-sidebar').classList.toggle('collapsed');
+      e.currentTarget.classList.toggle('active', !collapsed);
       if (!collapsed && this._thumbsDirty) this._renderThumbnails();
     });
-    document.getElementById('btn-toggle-right').addEventListener('click', () => {
+    document.getElementById('btn-toggle-right').addEventListener('click', (e) => {
       const collapsed = document.getElementById('right-sidebar').classList.toggle('collapsed');
+      e.currentTarget.classList.toggle('active', !collapsed);
       if (!collapsed && this._commentsDirty && this._isCommentsVisible()) this._renderCommentsPanel();
     });
 
@@ -950,7 +1348,14 @@ class AlasPdfViewerApp {
     document.querySelectorAll('.tool-btn[data-tool]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tool = btn.dataset.tool;
+        const alreadyActive = this.overlay.tool === tool;
         this.overlay.setTool(tool);
+        if (alreadyActive && this.toolbarConfig.propsMode === 'popover' && ['draw', 'highlight', 'eraser', 'text'].includes(tool)) {
+          this._propsPopoverOpen = !this._propsPopoverOpen;
+        } else {
+          this._propsPopoverOpen = false;
+        }
+        this._closeAllPopovers(this._propsPopoverOpen ? 'ink-subbar' : null);
         this._syncToolButtons(tool);
       });
     });
@@ -1383,10 +1788,18 @@ class AlasPdfViewerApp {
         d: 'draw',
         e: 'eraser',
         r: 'redact',
+        o: 'ocr-region',
       };
       if (map[k]) {
+        if (!this.toolbarConfig.editBarOpen && map[k] !== 'select' && map[k] !== 'hand') {
+          this.toolbarConfig = { ...this.toolbarConfig, editBarOpen: true };
+          this._applyToolbarConfig();
+        }
         this.overlay.setTool(map[k]);
         this._syncToolButtons(map[k]);
+      } else if (k === 'm') {
+        e.preventDefault();
+        this.mathPadModal.open();
       } else if (k === 'f') {
         e.preventDefault();
         this._setFocusMode(!this.focusMode);
@@ -1416,11 +1829,15 @@ class AlasPdfViewerApp {
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         this.overlay.deleteSelected();
       } else if (e.key === 'Escape') {
+        this._closeAllPopovers();
         this.overlay.setTool('select');
         this._syncToolButtons('select');
         this.overlay.clearSelection();
         document.getElementById('cmd-modal').classList.add('hidden');
         document.getElementById('stamp-modal').classList.add('hidden');
+        this.customizeModal.close();
+        this.mathPadModal.close();
+        this.ocrModal.close();
       } else if (e.key === 'F11') {
         e.preventDefault();
         this._setFocusMode(!this.focusMode);
@@ -1535,6 +1952,11 @@ class AlasPdfViewerApp {
       { label: tr.tools.organize, kbd: '', run: () => this.organizeView.open() },
       { label: tr.ink.cmdSelectRegion, kbd: 'G', run: () => { this.overlay.setTool('select-region'); this._syncToolButtons('select-region'); } },
       { label: tr.tools.draw, kbd: 'D', run: () => { this.overlay.setTool('draw'); this._syncToolButtons('draw'); } },
+      { label: tr.tools.math, kbd: 'M', run: () => this.mathPadModal.open() },
+      { label: tr.tools.ocr, kbd: '', run: () => this.ocrModal.open({ initialTab: 'run' }) },
+      { label: tr.tools['ocr-region'], kbd: 'O', run: () => { this.overlay.setTool('ocr-region'); this._syncToolButtons('ocr-region'); } },
+      { label: tr.ocr.manageModelsBtn, kbd: '', run: () => this.ocrModal.open({ initialTab: 'models' }) },
+      { label: tr.customize.title, kbd: '', run: () => this.customizeModal.open() },
       { label: tr.ink.cmdEraserPartial, kbd: 'E', run: () => { this.eraserMode = 'partial'; this.overlay.setEraserMode('partial'); this.overlay.setTool('eraser'); this._syncToolButtons('eraser'); this._syncInkControls(); } },
       { label: tr.ink.cmdEraserStroke, kbd: 'E', run: () => { this.eraserMode = 'stroke'; this.overlay.setEraserMode('stroke'); this.overlay.setTool('eraser'); this._syncToolButtons('eraser'); this._syncInkControls(); } },
       { label: tr.ink.cmdToggleStabilizer, kbd: '', run: () => document.getElementById('btn-stabilizer-toggle').click() },
@@ -1845,6 +2267,51 @@ class AlasPdfViewerApp {
       this.toast(getStrings(this.lang).focusEnteredToast, 'ok');
     } else if (document.fullscreenElement && document.exitFullscreen) {
       document.exitFullscreen().catch(() => {});
+    }
+  }
+
+  async _runRegionOcr(pageId, rectNorm) {
+    const tr = getStrings(this.lang);
+    const bridgeOn = Boolean(this.ocrManager.bridgeConfig?.enabled);
+    const ready = bridgeOn || (await this.ocrManager.isPackReady('ppocr-fa-en'));
+    if (!ready) {
+      this.toast(tr.ocr.downloadModelFirst, 'err');
+      this.ocrModal.open({ initialTab: 'models' });
+      return;
+    }
+
+    const pageIdx = this.store.getPageIndex(pageId);
+    if (pageIdx < 0) return;
+
+    this._setLoading(true);
+    try {
+      const hw = this.ocrManager.getHardwareProfile();
+      const rendered = await this.renderer.renderPageForOcr(pageIdx, { maxDim: hw.maxImageDim, cropNorm: rectNorm });
+      if (!rendered) return;
+      const res = await this.ocrManager.recognizePageImage(rendered.imageData, {
+        lang: 'fa+en',
+        base64Png: bridgeOn ? rendered.dataUrl : null,
+      });
+      const ocrDoc = createOcrDocument({
+        title: `${this.fileName} (Region)`,
+        pages: [{
+          pageIndex: pageIdx,
+          width: rendered.widthPt,
+          height: rendered.heightPt,
+          imageDataUrl: rendered.dataUrl,
+          blocks: res.blocks || [],
+        }],
+        engine: res.engine,
+      });
+      const imgMap = new Map([[0, { imageData: rendered.imageData, dataUrl: rendered.dataUrl }]]);
+      this.toast(tr.ocr.regionDoneToast, 'ok');
+      this.overlay.setTool('select');
+      this._syncToolButtons('select');
+      await this.ocrModal.open({ initialTab: 'review', preloadedDoc: ocrDoc, pageImages: imgMap });
+    } catch (err) {
+      this.toast(err?.message || 'Region OCR failed', 'err');
+    } finally {
+      this._setLoading(false);
     }
   }
 

@@ -1628,7 +1628,7 @@ function getDiscreteObjectRectPt(ann, vw, vh) {
     const h = (ann.h || 0.065) * vh;
     return { minX: x0, minY: y0, maxX: x0 + w, maxY: y0 + h };
   }
-  if (ann.type === 'redact' || ann.type === 'image' || ann.type === 'signature') {
+  if (ann.type === 'redact' || ann.type === 'image' || ann.type === 'signature' || ann.type === 'math') {
     const x0 = (ann.x || 0) * vw;
     const y0 = (ann.y || 0) * vh;
     const w = Math.max(4, (ann.w || 0) * vw);
