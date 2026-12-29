@@ -315,6 +315,11 @@ test('Built dist/ bundle is 100% standalone, rebranded to AlasPDF, and CSP-compl
   for (const spot of [25, 50, 72, 92]) {
     assert.match(viewerHtml, new RegExp(`data-pressure-val="${spot}"`), `Missing recommended pressure sweet-spot ${spot}%`);
   }
+  assert.doesNotMatch(viewerHtml, /id="standalone-pill"/i, '100% Standalone pill should be removed from topbar');
+  assert.match(viewerHtml, /id="btn-focus-mode"/i, 'Missing Fullscreen Writing Mode button');
+  assert.match(viewerHtml, /id="focus-hover-zone"/i, 'Missing hover reveal zone for Fullscreen Writing Mode');
+  assert.match(viewerHtml, /id="btn-exit-focus"/i, 'Missing Show Toolbar restore button inside hover bar');
+  assert.match(viewerCss, /\.studio-root\.focus-mode\s+\.focus-hover-zone:hover/, 'Missing CSS hover reveal rule for Fullscreen Writing Mode');
   assert.match(viewerCss, /cursor:\s*var\(--eraser-cursor/, 'Eraser must use zero-latency hardware SVG cursor CSS variable');
   assert.match(viewerCss, /\[data-perf="low"\]/, 'viewer.css must define [data-perf="low"] Low-End Mode overrides');
 });

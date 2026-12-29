@@ -1420,9 +1420,105 @@ html, body {
   box-shadow: none !important;
 }
 
+/* Fullscreen Writing / Focus Mode with Hover-Reveal Restore Bar */
+.focus-hover-zone {
+  display: none;
+}
+.studio-root.focus-mode .topbar,
+.studio-root.focus-mode .editbar,
+.studio-root.focus-mode .ink-subbar,
+.studio-root.focus-mode .sidebar {
+  display: none !important;
+}
+.studio-root.focus-mode .focus-hover-zone {
+  position: fixed;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 340px;
+  height: 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  z-index: 92;
+  pointer-events: auto;
+}
+.studio-root.focus-mode .focus-hover-zone:hover,
+.studio-root.focus-mode .focus-hover-zone:focus-within {
+  height: 58px;
+}
+.focus-edge-hint {
+  width: 42px;
+  height: 4px;
+  margin-top: 4px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  opacity: 0.28;
+  transition: opacity 0.15s ease;
+  pointer-events: none;
+}
+.studio-root.focus-mode .focus-hover-zone:hover .focus-edge-hint,
+.studio-root.focus-mode .focus-hover-zone:focus-within .focus-edge-hint {
+  opacity: 0;
+}
+.focus-restore-bar {
+  margin-top: 2px;
+  background: var(--bg-floating);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 4px 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  box-shadow: var(--shadow-md);
+  opacity: 0;
+  transform: translateY(-130%);
+  pointer-events: none;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+.studio-root.focus-mode .focus-hover-zone:hover .focus-restore-bar,
+.studio-root.focus-mode .focus-hover-zone:focus-within .focus-restore-bar {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+.focus-bar-btn {
+  height: 26px;
+  min-width: 26px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.focus-bar-btn:hover {
+  background: var(--bg-panel-hover);
+}
+.focus-bar-btn.active {
+  background: var(--blue-soft);
+  border-color: var(--blue);
+}
+.focus-bar-btn.primary {
+  background: var(--blue);
+  color: #ffffff;
+  padding: 0 11px;
+}
+.focus-bar-btn.primary:hover {
+  background: var(--blue-hover);
+}
+
 /* Print isolation: never print app chrome or sidebars */
 @media print {
-  .topbar, .editbar, .ink-subbar, .eraser-cursor, .sidebar, .find-bar, .toast-stack, .modal-backdrop, .welcome-screen {
+  .topbar, .editbar, .ink-subbar, .focus-hover-zone, .eraser-cursor, .sidebar, .find-bar, .toast-stack, .modal-backdrop, .welcome-screen {
     display: none !important;
   }
   html, body, .studio-root, .workspace, .viewport-wrap, .pdf-scroll-container {

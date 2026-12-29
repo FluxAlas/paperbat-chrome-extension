@@ -49,6 +49,7 @@ class AlasPdfViewerApp {
     this.theme = 'dark';
     this.paperInvert = false;
     this.lowEndMode = false;
+    this.focusMode = false;
     this.stabilizerEnabled = true;
     this.stabilizerStrength = 'very_low';
     this.pressureEnabled = true;
@@ -280,8 +281,8 @@ class AlasPdfViewerApp {
     });
     document.getElementById('lang-switch').setAttribute('aria-label', tr.langSwitchAria);
 
-    document.getElementById('standalone-pill').textContent = tr.standaloneBadge;
     document.getElementById('lbl-low-end').textContent = tr.lowEndLabel;
+    document.getElementById('lbl-exit-focus').textContent = tr.focusShowToolbar;
     document.getElementById('btn-fit-width').textContent = tr.fitWidth;
     document.getElementById('btn-fit-page').textContent = tr.fitPage;
     document.getElementById('btn-save').textContent = tr.save;
@@ -381,6 +382,7 @@ class AlasPdfViewerApp {
       'btn-zoom-in': tips.zoomIn,
       'btn-find': tips.find,
       'btn-low-end': tips.lowEnd,
+      'btn-focus-mode': tips.focusMode,
       'btn-invert': tips.invert,
       'btn-theme': tips.theme,
       'btn-print': tips.print,
@@ -671,6 +673,9 @@ class AlasPdfViewerApp {
     document.querySelectorAll('.tool-btn[data-tool]').forEach((b) => {
       b.classList.toggle('active', b.dataset.tool === tool);
     });
+    document.querySelectorAll('[data-focus-tool]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.focusTool === tool);
+    });
     const subbar = document.getElementById('ink-subbar');
     const drawGroup = document.getElementById('draw-subcontrols');
     const hlGroup = document.getElementById('highlight-subcontrols');
@@ -888,6 +893,17 @@ class AlasPdfViewerApp {
       const tr = getStrings(this.lang);
       this.toast(this.lowEndMode ? tr.lowEndOnToast : tr.lowEndOffToast, 'ok');
     });
+    document.getElementById('btn-focus-mode').addEventListener('click', () => this._setFocusMode(!this.focusMode));
+    document.getElementById('btn-exit-focus').addEventListener('click', () => this._setFocusMode(false));
+    document.querySelectorAll('[data-focus-tool]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tool = btn.dataset.focusTool;
+        this.overlay.setTool(tool);
+        this._syncToolButtons(tool);
+      });
+    });
+    document.getElementById('btn-focus-undo').addEventListener('click', () => this.store.undo());
+    document.getElementById('btn-focus-save').addEventListener('click', () => this._saveEditableInPlace());
     document.getElementById('btn-theme').addEventListener('click', async () => {
       this.theme = this.theme === 'dark' ? 'light' : 'dark';
       await chrome.storage.local.set({ theme: this.theme });
@@ -1371,6 +1387,9 @@ class AlasPdfViewerApp {
       if (map[k]) {
         this.overlay.setTool(map[k]);
         this._syncToolButtons(map[k]);
+      } else if (k === 'f') {
+        e.preventDefault();
+        this._setFocusMode(!this.focusMode);
       } else if (e.key === '[' || e.key === ']') {
         const step = e.key === ']' ? 1 : -1;
         if (this.overlay.tool === 'eraser') {
@@ -1404,8 +1423,7 @@ class AlasPdfViewerApp {
         document.getElementById('stamp-modal').classList.add('hidden');
       } else if (e.key === 'F11') {
         e.preventDefault();
-        if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
-        else document.exitFullscreen().catch(() => {});
+        this._setFocusMode(!this.focusMode);
       }
     });
   }
@@ -1521,6 +1539,7 @@ class AlasPdfViewerApp {
       { label: tr.ink.cmdEraserStroke, kbd: 'E', run: () => { this.eraserMode = 'stroke'; this.overlay.setEraserMode('stroke'); this.overlay.setTool('eraser'); this._syncToolButtons('eraser'); this._syncInkControls(); } },
       { label: tr.ink.cmdToggleStabilizer, kbd: '', run: () => document.getElementById('btn-stabilizer-toggle').click() },
       { label: tr.ink.cmdTogglePressure, kbd: '', run: () => document.getElementById('btn-pressure-toggle').click() },
+      { label: tr.ink.cmdToggleFocus, kbd: 'F', run: () => this._setFocusMode(!this.focusMode) },
       { label: tr.ink.cmdToggleLowEnd, kbd: '', run: () => document.getElementById('btn-low-end').click() },
       { label: tr.tools.signature, kbd: '', run: () => this.signatureModal.open() },
       { label: tr.tools.find, kbd: 'Ctrl+F', run: () => document.getElementById('btn-find').click() },
@@ -1806,6 +1825,27 @@ class AlasPdfViewerApp {
     if (!query) el.textContent = '';
     else if (!count) el.textContent = tr.noMatches;
     else el.textContent = tr.matchCount(active, count);
+  }
+
+  _setFocusMode(enabled) {
+    const next = Boolean(enabled);
+    if (next === this.focusMode) return;
+    this.focusMode = next;
+    const root = document.getElementById('app');
+    root.classList.toggle('focus-mode', next);
+    const btn = document.getElementById('btn-focus-mode');
+    if (btn) {
+      btn.classList.toggle('active', next);
+      btn.setAttribute('aria-pressed', String(next));
+    }
+    if (next) {
+      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+        document.documentElement.requestFullscreen().catch(() => {});
+      }
+      this.toast(getStrings(this.lang).focusEnteredToast, 'ok');
+    } else if (document.fullscreenElement && document.exitFullscreen) {
+      document.exitFullscreen().catch(() => {});
+    }
   }
 
   _setLoading(on) {
