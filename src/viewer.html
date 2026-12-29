@@ -72,6 +72,7 @@
         <button type="button" class="tool-btn" data-tool="text" title="Add Text (T)">T <span data-i18n="tools.text">Text</span></button>
         <button type="button" class="tool-btn" data-tool="note" title="Sticky Note (S)">📝 <span data-i18n="tools.note">Note</span></button>
         <button type="button" class="tool-btn" data-tool="draw" title="Draw (D)">✎ <span data-i18n="tools.draw">Draw</span></button>
+        <button type="button" class="tool-btn" data-tool="eraser" title="Eraser (E)">⌫ <span data-i18n="tools.eraser">Eraser</span></button>
       </div>
       <span class="divider"></span>
       <div class="tool-group">
@@ -90,12 +91,13 @@
       </div>
       <span class="divider"></span>
       <div class="tool-group style-controls">
-        <input type="color" id="tool-color" value="#f59e0b" title="Color" />
+        <input type="color" id="tool-color" value="#1473e6" title="Color" />
         <select id="tool-stroke" title="Stroke / Font size">
-          <option value="1.5">1.5px</option>
-          <option value="2.5" selected>2.5px</option>
-          <option value="4">4px</option>
-          <option value="7">7px</option>
+          <option value="1">1pt</option>
+          <option value="1.8">1.8pt</option>
+          <option value="2.5" selected>2.5pt</option>
+          <option value="4">4pt</option>
+          <option value="6">6pt</option>
         </select>
         <select id="tool-font-size" title="Font Size">
           <option value="12">12pt</option>
@@ -113,6 +115,51 @@
         <button type="button" class="icon-btn" id="btn-rot-cw" title="Rotate CW">⟳</button>
       </div>
     </nav>
+
+    <!-- Contextual Pen Stabilizer & Dual-Mode Eraser Sub-Bar -->
+    <div class="ink-subbar hidden" id="ink-subbar">
+      <div class="subbar-group hidden" id="draw-subcontrols">
+        <span class="subbar-label" id="lbl-ink-colors">Ink:</span>
+        <div class="swatch-row" id="ink-swatches">
+          <button type="button" class="ink-swatch" data-ink-color="#111827" style="background:#111827" aria-label="Black"></button>
+          <button type="button" class="ink-swatch active" data-ink-color="#1473e6" style="background:#1473e6" aria-label="Blue"></button>
+          <button type="button" class="ink-swatch" data-ink-color="#e11d48" style="background:#e11d48" aria-label="Red"></button>
+          <button type="button" class="ink-swatch" data-ink-color="#16a34a" style="background:#16a34a" aria-label="Green"></button>
+          <button type="button" class="ink-swatch" data-ink-color="#d97706" style="background:#d97706" aria-label="Amber"></button>
+        </div>
+        <span class="divider"></span>
+        <button type="button" class="stab-toggle active" id="btn-stabilizer-toggle" aria-pressed="true">
+          <span class="stab-icon">〰</span>
+          <span id="lbl-stabilizer">Stabilizer</span>
+          <span class="stab-pill" id="lbl-stabilizer-state">ON</span>
+        </button>
+        <select id="stabilizer-strength" class="subbar-select" aria-label="Stabilizer strength">
+          <option value="low" id="opt-stab-low">Low</option>
+          <option value="medium" selected id="opt-stab-med">Medium</option>
+          <option value="strong" id="opt-stab-strong">Strong</option>
+        </select>
+        <span class="divider"></span>
+        <button type="button" class="top-btn" id="btn-quick-eraser">⌫ <span data-i18n="tools.eraser">Eraser</span></button>
+      </div>
+
+      <div class="subbar-group hidden" id="eraser-subcontrols">
+        <span class="subbar-label" id="lbl-eraser-mode">Eraser mode:</span>
+        <div class="mode-switch" id="eraser-mode-switch" role="group">
+          <button type="button" class="mode-opt active" data-eraser-mode="partial" id="btn-eraser-partial">Area / Pixel</button>
+          <button type="button" class="mode-opt" data-eraser-mode="stroke" id="btn-eraser-stroke">Whole Stroke (Edge)</button>
+        </div>
+        <span class="divider"></span>
+        <span class="subbar-label" id="lbl-eraser-size">Size:</span>
+        <select id="eraser-size" class="subbar-select" aria-label="Eraser radius">
+          <option value="8">8pt</option>
+          <option value="16" selected>16pt</option>
+          <option value="28">28pt</option>
+          <option value="44">44pt</option>
+        </select>
+        <span class="divider"></span>
+        <button type="button" class="top-btn" id="btn-quick-draw">✎ <span data-i18n="tools.draw">Draw</span></button>
+      </div>
+    </div>
 
     <!-- Floating Find Bar -->
     <div class="find-bar hidden" id="find-bar">

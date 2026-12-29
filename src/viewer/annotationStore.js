@@ -210,6 +210,15 @@ export class AnnotationStore {
     return true;
   }
 
+  replacePageAnnotations(pageId, nextAnnotations, recordHistory = true) {
+    if (!this.getPage(pageId)) return false;
+    if (recordHistory) this.pushSnapshot();
+    this.annotationsByPage[pageId] = deepClone(nextAnnotations);
+    this.isDirty = true;
+    this._emit('annotation');
+    return true;
+  }
+
   setFormValue(fieldName, value) {
     this.formValues[fieldName] = value;
     this.isDirty = true;

@@ -22,6 +22,10 @@ class PaperbatViewerApp {
     this.lang = 'fa';
     this.theme = 'dark';
     this.paperInvert = false;
+    this.stabilizerEnabled = true;
+    this.stabilizerStrength = 'medium';
+    this.eraserMode = 'partial';
+    this.eraserSize = 16;
     this.sourceUrl = '';
     this.fileName = 'document.pdf';
     this.rawBytes = null;
@@ -100,12 +104,29 @@ class PaperbatViewerApp {
   }
 
   async init() {
-    const stored = await chrome.storage.local.get({ theme: 'dark', lang: 'fa', paperInvert: false });
+    const stored = await chrome.storage.local.get({
+      theme: 'dark',
+      lang: 'fa',
+      paperInvert: false,
+      stabilizerEnabled: true,
+      stabilizerStrength: 'medium',
+      eraserMode: 'partial',
+      eraserSize: 16,
+    });
     this.theme = stored.theme || 'dark';
     this.lang = stored.lang || 'fa';
     this.paperInvert = Boolean(stored.paperInvert);
+    this.stabilizerEnabled = stored.stabilizerEnabled !== false;
+    this.stabilizerStrength = stored.stabilizerStrength || 'medium';
+    this.eraserMode = stored.eraserMode === 'stroke' ? 'stroke' : 'partial';
+    this.eraserSize = Number(stored.eraserSize) || 16;
+
+    this.overlay.setStabilizer(this.stabilizerEnabled, this.stabilizerStrength);
+    this.overlay.setEraserMode(this.eraserMode);
+    this.overlay.setEraserRadius(this.eraserSize);
 
     this._applyThemeAndLang();
+    this._syncInkControls();
     this._bindUI();
     this._bindShortcuts();
     this._bindDragDropAndPaste();
@@ -239,6 +260,21 @@ class PaperbatViewerApp {
     document.getElementById('stamp-custom-text').placeholder = tr.stampCustomPlaceholder;
     document.getElementById('stamp-apply').textContent = tr.stampApply;
     document.getElementById('cmd-input').placeholder = tr.cmdPlaceholder;
+
+    // Ink stabilizer & dual-mode eraser labels
+    document.getElementById('lbl-ink-colors').textContent = tr.ink.inkColors;
+    document.getElementById('lbl-stabilizer').textContent = tr.ink.stabilizer;
+    document.getElementById('btn-stabilizer-toggle').title = tr.ink.stabilizerTip;
+    document.getElementById('lbl-stabilizer-state').textContent = this.stabilizerEnabled ? tr.ink.stabOn : tr.ink.stabOff;
+    document.getElementById('opt-stab-low').textContent = tr.ink.stabLow;
+    document.getElementById('opt-stab-med').textContent = tr.ink.stabMed;
+    document.getElementById('opt-stab-strong').textContent = tr.ink.stabStrong;
+    document.getElementById('lbl-eraser-mode').textContent = tr.ink.eraserMode;
+    document.getElementById('btn-eraser-partial').textContent = tr.ink.eraserPartial;
+    document.getElementById('btn-eraser-partial').title = tr.ink.eraserPartialTip;
+    document.getElementById('btn-eraser-stroke').textContent = tr.ink.eraserStroke;
+    document.getElementById('btn-eraser-stroke').title = tr.ink.eraserStrokeTip;
+    document.getElementById('lbl-eraser-size').textContent = tr.ink.eraserSize;
 
     // Localize icon tooltips
     const titleMap = {
@@ -402,6 +438,37 @@ class PaperbatViewerApp {
     document.querySelectorAll('.tool-btn[data-tool]').forEach((b) => {
       b.classList.toggle('active', b.dataset.tool === tool);
     });
+    const subbar = document.getElementById('ink-subbar');
+    const drawGroup = document.getElementById('draw-subcontrols');
+    const eraserGroup = document.getElementById('eraser-subcontrols');
+    const isDraw = tool === 'draw';
+    const isEraser = tool === 'eraser';
+    subbar.classList.toggle('hidden', !isDraw && !isEraser);
+    drawGroup.classList.toggle('hidden', !isDraw);
+    eraserGroup.classList.toggle('hidden', !isEraser);
+  }
+
+  _syncInkControls() {
+    const tr = getStrings(this.lang);
+    const stabBtn = document.getElementById('btn-stabilizer-toggle');
+    stabBtn.classList.toggle('active', this.stabilizerEnabled);
+    stabBtn.setAttribute('aria-pressed', String(this.stabilizerEnabled));
+    document.getElementById('lbl-stabilizer-state').textContent = this.stabilizerEnabled ? tr.ink.stabOn : tr.ink.stabOff;
+
+    const stabSel = document.getElementById('stabilizer-strength');
+    stabSel.value = this.stabilizerStrength;
+    stabSel.disabled = !this.stabilizerEnabled;
+
+    document.querySelectorAll('#eraser-mode-switch .mode-opt').forEach((btn) => {
+      const active = btn.dataset.eraserMode === this.eraserMode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    document.getElementById('eraser-size').value = String(this.eraserSize);
+
+    document.querySelectorAll('#ink-swatches .ink-swatch').forEach((sw) => {
+      sw.classList.toggle('active', sw.dataset.inkColor.toLowerCase() === this.overlay.color.toLowerCase());
+    });
   }
 
   _bindUI() {
@@ -534,9 +601,60 @@ class PaperbatViewerApp {
       });
     });
 
-    document.getElementById('tool-color').addEventListener('input', (e) => this.overlay.setColor(e.target.value));
+    document.getElementById('tool-color').addEventListener('input', (e) => {
+      this.overlay.setColor(e.target.value);
+      this._syncInkControls();
+    });
     document.getElementById('tool-stroke').addEventListener('change', (e) => this.overlay.setStrokeWidth(Number(e.target.value)));
     document.getElementById('tool-font-size').addEventListener('change', (e) => { this.overlay.fontSize = Number(e.target.value) || 15; });
+
+    // Pen Stabilizer & Dual-Mode Eraser sub-bar controls
+    document.querySelectorAll('#ink-swatches .ink-swatch').forEach((sw) => {
+      sw.addEventListener('click', () => {
+        const col = sw.dataset.inkColor;
+        this.overlay.setColor(col);
+        document.getElementById('tool-color').value = col;
+        this._syncInkControls();
+      });
+    });
+
+    document.getElementById('btn-stabilizer-toggle').addEventListener('click', async () => {
+      this.stabilizerEnabled = !this.stabilizerEnabled;
+      this.overlay.setStabilizer(this.stabilizerEnabled, this.stabilizerStrength);
+      await chrome.storage.local.set({ stabilizerEnabled: this.stabilizerEnabled });
+      this._syncInkControls();
+    });
+
+    document.getElementById('stabilizer-strength').addEventListener('change', async (e) => {
+      this.stabilizerStrength = e.target.value;
+      this.overlay.setStabilizer(this.stabilizerEnabled, this.stabilizerStrength);
+      await chrome.storage.local.set({ stabilizerStrength: this.stabilizerStrength });
+    });
+
+    document.querySelectorAll('#eraser-mode-switch .mode-opt').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        this.eraserMode = btn.dataset.eraserMode === 'stroke' ? 'stroke' : 'partial';
+        this.overlay.setEraserMode(this.eraserMode);
+        await chrome.storage.local.set({ eraserMode: this.eraserMode });
+        this._syncInkControls();
+      });
+    });
+
+    document.getElementById('eraser-size').addEventListener('change', async (e) => {
+      this.eraserSize = Number(e.target.value) || 16;
+      this.overlay.setEraserRadius(this.eraserSize);
+      await chrome.storage.local.set({ eraserSize: this.eraserSize });
+    });
+
+    document.getElementById('btn-quick-eraser').addEventListener('click', () => {
+      this.overlay.setTool('eraser');
+      this._syncToolButtons('eraser');
+    });
+
+    document.getElementById('btn-quick-draw').addEventListener('click', () => {
+      this.overlay.setTool('draw');
+      this._syncToolButtons('draw');
+    });
 
     document.getElementById('btn-undo').addEventListener('click', () => this.store.undo());
     document.getElementById('btn-redo').addEventListener('click', () => this.store.redo());
@@ -834,10 +952,26 @@ class PaperbatViewerApp {
       if (inInput) return;
 
       const k = e.key.toLowerCase();
-      const map = { v: 'select', h: 'hand', u: 'highlight', t: 'text', s: 'note', d: 'draw', r: 'redact' };
+      const map = { v: 'select', h: 'hand', u: 'highlight', t: 'text', s: 'note', d: 'draw', e: 'eraser', r: 'redact' };
       if (map[k]) {
         this.overlay.setTool(map[k]);
         this._syncToolButtons(map[k]);
+      } else if (e.key === '[' || e.key === ']') {
+        const step = e.key === ']' ? 1 : -1;
+        if (this.overlay.tool === 'eraser') {
+          const sizes = [8, 16, 28, 44];
+          const curIdx = Math.max(0, sizes.indexOf(this.eraserSize));
+          this.eraserSize = sizes[Math.max(0, Math.min(sizes.length - 1, curIdx + step))];
+          this.overlay.setEraserRadius(this.eraserSize);
+          this._syncInkControls();
+        } else if (this.overlay.tool === 'draw') {
+          const widths = [1, 1.8, 2.5, 4, 6];
+          let curIdx = widths.findIndex((w) => Math.abs(w - this.overlay.strokeWidth) < 0.2);
+          if (curIdx < 0) curIdx = 2;
+          const nextW = widths[Math.max(0, Math.min(widths.length - 1, curIdx + step))];
+          this.overlay.setStrokeWidth(nextW);
+          document.getElementById('tool-stroke').value = String(nextW);
+        }
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         this.overlay.deleteSelected();
       } else if (e.key === 'Escape') {
@@ -950,6 +1084,10 @@ class PaperbatViewerApp {
       { label: tr.openFile, kbd: 'Ctrl+O', run: () => document.getElementById('file-open-input').click() },
       { label: tr.save, kbd: 'Ctrl+S', run: () => this._saveAndDownload() },
       { label: tr.tools.organize, kbd: '', run: () => this.organizeView.open() },
+      { label: tr.tools.draw, kbd: 'D', run: () => { this.overlay.setTool('draw'); this._syncToolButtons('draw'); } },
+      { label: tr.ink.cmdEraserPartial, kbd: 'E', run: () => { this.eraserMode = 'partial'; this.overlay.setEraserMode('partial'); this.overlay.setTool('eraser'); this._syncToolButtons('eraser'); this._syncInkControls(); } },
+      { label: tr.ink.cmdEraserStroke, kbd: 'E', run: () => { this.eraserMode = 'stroke'; this.overlay.setEraserMode('stroke'); this.overlay.setTool('eraser'); this._syncToolButtons('eraser'); this._syncInkControls(); } },
+      { label: tr.ink.cmdToggleStabilizer, kbd: '', run: () => document.getElementById('btn-stabilizer-toggle').click() },
       { label: tr.tools.signature, kbd: '', run: () => this.signatureModal.open() },
       { label: tr.tools.find, kbd: 'Ctrl+F', run: () => document.getElementById('btn-find').click() },
       { label: tr.proCompress, kbd: 'CLI', run: () => document.getElementById('btn-pro-compress').click() },

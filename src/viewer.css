@@ -331,6 +331,128 @@ html, body {
   font-size: 11.5px;
 }
 
+/* Contextual Pen Stabilizer & Dual-Mode Eraser Sub-Bar */
+.ink-subbar {
+  height: 36px;
+  background: var(--bg-chrome);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  gap: 8px;
+  overflow-x: auto;
+  flex-shrink: 0;
+  z-index: 24;
+}
+
+.subbar-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.subbar-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.swatch-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ink-swatch {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.1s ease, border-color 0.1s ease;
+}
+.ink-swatch:hover { transform: scale(1.12); }
+.ink-swatch.active {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px var(--blue);
+}
+
+.stab-toggle {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.stab-toggle:hover { background: var(--bg-panel-hover); }
+.stab-toggle.active {
+  border-color: var(--blue);
+  background: var(--blue-soft);
+  color: var(--text);
+}
+
+.stab-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-panel-active);
+  color: var(--text-muted);
+}
+.stab-toggle.active .stab-pill {
+  background: var(--blue);
+  color: #ffffff;
+}
+
+.subbar-select {
+  height: 26px;
+  background: var(--bg-input);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0 6px;
+  font-family: inherit;
+  font-size: 11.5px;
+}
+.subbar-select:disabled { opacity: 0.45; }
+
+.mode-switch {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+  height: 26px;
+}
+
+.mode-opt {
+  height: 20px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.mode-opt:hover { color: var(--text); background: var(--bg-panel-hover); }
+.mode-opt.active { background: var(--blue); color: #ffffff; }
+
 /* Find Bar */
 .find-bar {
   position: fixed;
@@ -571,6 +693,29 @@ html, body {
 .pdf-annot-overlay[data-tool]:not([data-tool="select"]):not([data-tool="hand"]) {
   pointer-events: auto;
   cursor: crosshair;
+}
+.pdf-annot-overlay[data-tool="draw"],
+.pdf-annot-overlay[data-tool="eraser"] {
+  touch-action: none;
+}
+.pdf-annot-overlay[data-tool="eraser"] {
+  cursor: none;
+}
+
+.eraser-cursor {
+  position: fixed;
+  pointer-events: none;
+  border-radius: 50%;
+  border: 2px solid #e11d48;
+  background: rgba(225, 29, 72, 0.12);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.85);
+  transform: translate(-50%, -50%);
+  z-index: 95;
+}
+.eraser-cursor[data-mode="stroke"] {
+  border-style: dashed;
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.14);
 }
 
 .annot-svg {
@@ -1032,7 +1177,7 @@ html, body {
 
 /* Print isolation: never print app chrome or sidebars */
 @media print {
-  .topbar, .editbar, .sidebar, .find-bar, .toast-stack, .modal-backdrop, .welcome-screen {
+  .topbar, .editbar, .ink-subbar, .eraser-cursor, .sidebar, .find-bar, .toast-stack, .modal-backdrop, .welcome-screen {
     display: none !important;
   }
   html, body, .studio-root, .workspace, .viewport-wrap, .pdf-scroll-container {

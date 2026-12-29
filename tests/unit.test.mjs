@@ -6,11 +6,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
+import { PDFDocument, PDFName } from 'pdf-lib';
 
 import { AnnotationStore } from '../src/viewer/annotationStore.js';
 import { savePdf, isWinAnsiSafe, mapPointToPdf } from '../src/viewer/pdfSaver.js';
 import { splitJsonFrames, ChunkReassembler, bytesToBase64, base64ToBytes } from '../src/native/bridge.js';
 import { STRINGS } from '../src/i18n/strings.js';
+import {
+  DEFAULT_PAGE_W,
+  DEFAULT_PAGE_H,
+  isStrokeDot,
+  StrokeStabilizer,
+  buildSvgPathD,
+  eraseStrokes,
+} from '../src/viewer/inkEngine.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(os.homedir(), '.local', 'bin', 'paperbat-cli');
@@ -261,4 +271,269 @@ test('Bilingual FA/EN mode: symmetric locale keys and segmented switcher in view
     assert.match(html, /data-lang="fa"/i, `${htmlFile} missing Persian switcher button`);
     assert.match(html, /data-lang="en"/i, `${htmlFile} missing English switcher button`);
   }
+
+  const viewerHtml = fs.readFileSync(path.join(distDir, 'viewer.html'), 'utf8');
+  assert.match(viewerHtml, /data-tool="eraser"/i, 'viewer.html missing Eraser tool');
+  assert.match(viewerHtml, /id="btn-stabilizer-toggle"/i, 'viewer.html missing Stylus Stabilizer toggle');
+  assert.match(viewerHtml, /data-eraser-mode="partial"/i, 'viewer.html missing Partial/Pixel eraser mode');
+  assert.match(viewerHtml, /data-eraser-mode="stroke"/i, 'viewer.html missing Whole-Stroke eraser mode');
+});
+
+function extractDecompressedPageStreams(pdfDoc, pageIndex = 0) {
+  const page = pdfDoc.getPages()[pageIndex];
+  const contents = page.node.get(PDFName.of('Contents'));
+  const streams = [];
+  const collect = (obj) => {
+    const resolved = pdfDoc.context.lookup(obj);
+    if (!resolved) return;
+    if (Array.isArray(resolved.array)) {
+      for (const item of resolved.array) collect(item);
+    } else if (typeof resolved.getContents === 'function') {
+      const raw = resolved.getContents();
+      try {
+        streams.push(zlib.inflateSync(Buffer.from(raw)).toString('latin1'));
+      } catch {
+        streams.push(Buffer.from(raw).toString('latin1'));
+      }
+    }
+  };
+  collect(contents);
+  return streams.join('\n');
+}
+
+test('Vector ink & Xournal++ zero-length dot bug fix: vector Bezier paths and real visible dots', async () => {
+  // Single-point tap & micro-jitter tap must both be detected as dots
+  assert.equal(isStrokeDot([{ x: 0.5, y: 0.5 }], DEFAULT_PAGE_W, DEFAULT_PAGE_H, 4), true);
+  assert.equal(
+    isStrokeDot([{ x: 0.25, y: 0.25 }, { x: 0.2501, y: 0.2501 }], DEFAULT_PAGE_W, DEFAULT_PAGE_H, 4),
+    true
+  );
+  assert.equal(
+    isStrokeDot([{ x: 0.1, y: 0.1 }, { x: 0.4, y: 0.1 }], DEFAULT_PAGE_W, DEFAULT_PAGE_H, 4),
+    false
+  );
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'paperbat-ink-test-'));
+  try {
+    const store = new AnnotationStore();
+    store.loadDocument([{ isBlank: true, sourceDocIndex: -1, sourcePageIndex: -1, widthPt: 400, heightPt: 400 }]);
+    const pid = store.pages[0].id;
+
+    // 1) Single-tap dot right in the center (crimson #e11d48, 8pt diameter -> clearly visible at 150 DPI)
+    store.addAnnotation(pid, {
+      type: 'draw',
+      color: '#e11d48',
+      strokeWidth: 8,
+      points: [{ x: 0.5, y: 0.5 }],
+      isDot: true,
+    });
+    // 2) Micro-jitter tap (2 points < 0.1pt apart — would be a 0-length invisible bug in Xournal++)
+    store.addAnnotation(pid, {
+      type: 'draw',
+      color: '#1473e6',
+      strokeWidth: 6,
+      points: [{ x: 0.25, y: 0.25 }, { x: 0.2501, y: 0.2501 }],
+    });
+    // 3) Smooth multi-point stabilized vector stroke
+    store.addAnnotation(pid, {
+      type: 'draw',
+      color: '#111827',
+      strokeWidth: 3,
+      smoothed: true,
+      points: [
+        { x: 0.1, y: 0.75 },
+        { x: 0.3, y: 0.65 },
+        { x: 0.5, y: 0.80 },
+        { x: 0.8, y: 0.70 },
+      ],
+    });
+
+    const saved = await savePdf({ sourcePdfBuffers: [], store });
+    const parsedDoc = await PDFDocument.load(saved);
+    const streamText = extractDecompressedPageStreams(parsedDoc, 0);
+
+    // Must contain Round Cap (1 J), Round Join (1 j), cubic Bezier (c), stroke (S), and filled circle (f)
+    assert.match(streamText, /\b1 J\b/, 'Vector stroke must set Round LineCap (1 J)');
+    assert.match(streamText, /\b1 j\b/, 'Vector stroke must set Round LineJoin (1 j)');
+    assert.match(streamText, /\bc\b/, 'Vector curves and circle dots must use cubic Bezier operators');
+    assert.match(streamText, /\bS\b/, 'Vector stroke must be stroked');
+    assert.match(streamText, /\bf\b/, 'Dot must be emitted as filled vector circle (not 0-length stroke)');
+
+    // Must NOT embed any raster XObject images for pure vector ink
+    const resDict = parsedDoc.getPages()[0].node.Resources();
+    const xobjs = resDict ? resDict.get(PDFName.of('XObject')) : null;
+    assert.equal(!xobjs || xobjs.dict.size === 0, true, 'Pure vector draw strokes must not emit raster XObject images');
+
+    // Render with real PDF rasterizer (paperbat-cli / hayro) and verify the center dot pixel is crimson!
+    const pdfPath = path.join(tmp, 'dots.pdf');
+    const imgDir = path.join(tmp, 'imgs');
+    fs.mkdirSync(imgDir);
+    fs.writeFileSync(pdfPath, saved);
+    execFileSync(CLI, ['to-images', pdfPath, '-o', imgDir, '--dpi', '150']);
+    const pngFile = fs.readdirSync(imgDir).find((f) => f.endsWith('.png'));
+    assert.ok(pngFile, 'paperbat-cli to-images must produce a PNG');
+
+    // Sample center pixel via Python stdlib (no extra deps) or zlib: confirm non-white crimson dot rendered!
+    const pixelOut = execFileSync(
+      'python3',
+      [
+        '-c',
+        `import struct, zlib, sys
+data = open(sys.argv[1], 'rb').read()
+pos = 8; w = h = bit = col = 0; idat = bytearray()
+while pos < len(data):
+    ln = struct.unpack('>I', data[pos:pos+4])[0]
+    t = data[pos+4:pos+8]
+    chunk = data[pos+8:pos+8+ln]
+    pos += 12 + ln
+    if t == b'IHDR': w, h, bit, col = struct.unpack('>IIBB', chunk[:10])
+    elif t == b'IDAT': idat.extend(chunk)
+raw = zlib.decompress(bytes(idat))
+bpp = 4 if col == 6 else 3
+stride = w * bpp
+prev = bytearray(stride)
+rows = []
+idx = 0
+for y in range(h):
+    flt = raw[idx]; idx += 1
+    row = bytearray(raw[idx:idx+stride]); idx += stride
+    for i in range(stride):
+        a = row[i-bpp] if i >= bpp else 0
+        b = prev[i]
+        c = prev[i-bpp] if i >= bpp else 0
+        if flt == 1: row[i] = (row[i] + a) & 255
+        elif flt == 2: row[i] = (row[i] + b) & 255
+        elif flt == 3: row[i] = (row[i] + ((a + b) >> 1)) & 255
+        elif flt == 4:
+            p = a + b - c
+            pa, pb, pc = abs(p-a), abs(p-b), abs(p-c)
+            pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+            row[i] = (row[i] + pr) & 255
+    rows.append(row); prev = row
+cx, cy = w // 2, h // 2
+off = cx * bpp
+print(f'{rows[cy][off]},{rows[cy][off+1]},{rows[cy][off+2]}')`,
+        path.join(imgDir, pngFile),
+      ],
+      { encoding: 'utf8' }
+    ).trim();
+    const [r, g, b] = pixelOut.split(',').map(Number);
+    assert.ok(r > 180 && g < 80 && b < 110, `Expected crimson dot at page center, got rgb(${r},${g},${b})`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Stylus Stabilizer: reduces tremor when ON, preserves sharp corners & dots, raw when OFF', () => {
+  // 1) Shaky horizontal line with high-frequency hand tremor
+  const noisy = [];
+  for (let i = 0; i <= 40; i++) {
+    const t = i / 40;
+    const jitter = (i % 2 === 0 ? 1 : -1) * 0.008; // ~6.7pt vertical tremor
+    noisy.push({ x: 0.1 + t * 0.8, y: 0.5 + (i === 0 || i === 40 ? 0 : jitter) });
+  }
+
+  const stabOn = new StrokeStabilizer({ enabled: true, strength: 'strong', vw: 600, vh: 800, strokeWidth: 2.5 });
+  stabOn.start(noisy[0]);
+  for (let i = 1; i < noisy.length - 1; i++) stabOn.push(noisy[i]);
+  const resOn = stabOn.finish(noisy[noisy.length - 1]);
+
+  const stabOff = new StrokeStabilizer({ enabled: false, vw: 600, vh: 800, strokeWidth: 2.5 });
+  stabOff.start(noisy[0]);
+  for (let i = 1; i < noisy.length - 1; i++) stabOff.push(noisy[i]);
+  const resOff = stabOff.finish(noisy[noisy.length - 1]);
+
+  const rmsY = (pts) => Math.sqrt(pts.reduce((acc, p) => acc + Math.pow((p.y - 0.5) * 800, 2), 0) / pts.length);
+  assert.equal(resOn.isDot, false);
+  assert.equal(resOn.smoothed, true);
+  assert.equal(resOff.smoothed, false);
+  assert.ok(rmsY(resOn.points) < rmsY(resOff.points) * 0.5, `Stabilizer must cut jitter: on=${rmsY(resOn.points)} off=${rmsY(resOff.points)}`);
+
+  // 2) Sharp 90-degree L-corner preservation (important for Persian letters د، ک، ر)
+  const cornerPts = [
+    { x: 0.2, y: 0.2 },
+    { x: 0.2, y: 0.3 },
+    { x: 0.2, y: 0.4 },
+    { x: 0.2, y: 0.5 },
+    { x: 0.3, y: 0.5 },
+    { x: 0.4, y: 0.5 },
+    { x: 0.5, y: 0.5 },
+  ];
+  const stabCorner = new StrokeStabilizer({ enabled: true, strength: 'medium', vw: 600, vh: 800, strokeWidth: 2.5 });
+  stabCorner.start(cornerPts[0]);
+  for (let i = 1; i < cornerPts.length - 1; i++) stabCorner.push(cornerPts[i]);
+  const resCorner = stabCorner.finish(cornerPts[cornerPts.length - 1]);
+  const minDistToCorner = Math.min(...resCorner.points.map((p) => Math.hypot((p.x - 0.2) * 600, (p.y - 0.5) * 800)));
+  assert.ok(minDistToCorner < 16, `Sharp corner should stay close to (0.2, 0.5), dist=${minDistToCorner}`);
+
+  // 3) Single tap with stabilizer ON must still emit a dot (never eaten!)
+  const stabDot = new StrokeStabilizer({ enabled: true, strength: 'strong', vw: 600, vh: 800, strokeWidth: 3 });
+  stabDot.start({ x: 0.42, y: 0.63 });
+  const resDot = stabDot.finish({ x: 0.42, y: 0.63 });
+  assert.equal(resDot.isDot, true);
+  assert.equal(resDot.points.length, 1);
+
+  // SVG path helper sanity: smoothed multi-point corner produces Q curves, straight 2-pt line stays compact M..L
+  assert.match(buildSvgPathD(resCorner.points, 600, 800, true), /^M .* Q .* L /);
+  assert.match(buildSvgPathD(resOn.points, 600, 800, true), /^M .* L /);
+});
+
+test('Two-mode Eraser: Partial (area vector split) and Whole-Stroke (Microsoft Edge style)', async () => {
+  const vw = 600;
+  const vh = 800;
+  const baseAnns = [
+    {
+      id: 'stroke-a',
+      type: 'draw',
+      color: '#1473e6',
+      strokeWidth: 3,
+      smoothed: false,
+      points: [{ x: 0.1, y: 0.5 }, { x: 0.9, y: 0.5 }],
+    },
+    {
+      id: 'stroke-b',
+      type: 'draw',
+      color: '#16a34a',
+      strokeWidth: 3,
+      smoothed: false,
+      points: [{ x: 0.1, y: 0.8 }, { x: 0.9, y: 0.8 }],
+    },
+    {
+      id: 'dot-c',
+      type: 'draw',
+      color: '#e11d48',
+      strokeWidth: 4,
+      isDot: true,
+      points: [{ x: 0.5, y: 0.5 }],
+    },
+  ];
+
+  // Mode 1: Partial / Area Eraser cutting right through the middle of stroke-a and dot-c
+  const partialRes = eraseStrokes(baseAnns, { x: 0.5, y: 0.45 }, { x: 0.5, y: 0.55 }, 20, 'partial', vw, vh);
+  assert.equal(partialRes.changed, true);
+  // dot-c removed, stroke-b untouched, stroke-a split cleanly into 2 vector pieces -> total 3 draw annotations
+  assert.equal(partialRes.annotations.length, 3);
+  const splitPieces = partialRes.annotations.filter((a) => a.color === '#1473e6');
+  assert.equal(splitPieces.length, 2, 'Partial eraser must split horizontal stroke cleanly into 2 vector sub-strokes');
+  for (const piece of splitPieces) {
+    for (const pt of piece.points) {
+      const distFromCutCenter = Math.hypot((pt.x - 0.5) * vw, (pt.y - 0.5) * vh);
+      assert.ok(distFromCutCenter >= 19.5, `No surviving point may remain inside erased circle, dist=${distFromCutCenter}`);
+    }
+  }
+  assert.ok(partialRes.annotations.some((a) => a.id === 'stroke-b'), 'Untouched stroke-b must remain intact');
+  assert.ok(!partialRes.annotations.some((a) => a.id === 'dot-c'), 'dot-c inside eraser area must be deleted');
+
+  // Verify partially erased vector strokes still save cleanly to a valid PDF
+  const store = new AnnotationStore();
+  store.loadDocument([{ isBlank: true, sourceDocIndex: -1, sourcePageIndex: -1, widthPt: vw, heightPt: vh }]);
+  store.replacePageAnnotations(store.pages[0].id, partialRes.annotations);
+  const pdfBytes = await savePdf({ sourcePdfBuffers: [], store });
+  assert.ok(pdfBytes.length > 200);
+
+  // Mode 2: Whole-Stroke Eraser (Microsoft Edge style) touching stroke-a + dot-c
+  const strokeRes = eraseStrokes(baseAnns, { x: 0.5, y: 0.49 }, { x: 0.5, y: 0.51 }, 12, 'stroke', vw, vh);
+  assert.equal(strokeRes.changed, true);
+  assert.equal(strokeRes.annotations.length, 1);
+  assert.equal(strokeRes.annotations[0].id, 'stroke-b');
 });

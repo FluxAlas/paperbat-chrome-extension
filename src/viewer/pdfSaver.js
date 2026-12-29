@@ -2,7 +2,27 @@
 // Supports reordered/rotated/merged/blank pages, all Paperbat annotation types, AcroForm values,
 // document metadata, and crisp HarfBuzz-shaped PNG embedding for Persian/Arabic/non-WinAnsi text.
 
-import { PDFDocument, StandardFonts, degrees, rgb } from 'pdf-lib';
+import {
+  PDFDocument,
+  PDFName,
+  StandardFonts,
+  LineCapStyle,
+  LineJoinStyle,
+  degrees,
+  rgb,
+  pushGraphicsState,
+  popGraphicsState,
+  setGraphicsState,
+  setLineCap,
+  setLineJoin,
+  setLineWidth,
+  setStrokingColor,
+  moveTo,
+  lineTo,
+  appendBezierCurve,
+  stroke,
+} from 'pdf-lib';
+import { isStrokeDot, dotCenter, buildPdfStrokeSegments } from './inkEngine.js';
 
 export function hexToRgb(hex, fallback = '#1473e6') {
   const raw = String(hex || fallback).trim().replace(/^#/, '');
@@ -184,6 +204,22 @@ export async function savePdf({ sourcePdfBuffers, store, renderTextToPng = defau
     return fontCache[key];
   }
 
+  // Cache ExtGState objects per document for stroke opacity < 1
+  const extGStateCache = new Map();
+  function getStrokeOpacityGState(page, opacity) {
+    const key = Math.round(opacity * 100);
+    let entry = extGStateCache.get(key);
+    if (!entry) {
+      const gsName = PDFName.of(`GS_PB_A${key}`);
+      const gsDict = outDoc.context.obj({ Type: 'ExtGState', CA: opacity, ca: opacity });
+      const gsRef = outDoc.context.register(gsDict);
+      entry = { gsName, gsRef };
+      extGStateCache.set(key, entry);
+    }
+    page.node.setExtGState(entry.gsName, entry.gsRef);
+    return entry.gsName;
+  }
+
   // Metadata
   if (store.metadata.title) outDoc.setTitle(store.metadata.title);
   if (store.metadata.author) outDoc.setAuthor(store.metadata.author);
@@ -244,12 +280,47 @@ export async function savePdf({ sourcePdfBuffers, store, renderTextToPng = defau
       } else if (ann.type === 'redact') {
         const box = mapRectToPdf(ann.x, ann.y, ann.w, ann.h, pw, ph, totalRot);
         pdfPage.drawRectangle({ ...box, color: rgb(0, 0, 0), opacity: 1 });
-      } else if (ann.type === 'draw' && Array.isArray(ann.points) && ann.points.length > 1) {
-        const thickness = Math.max(1, ann.strokeWidth || 2.5);
-        for (let i = 1; i < ann.points.length; i++) {
-          const p1 = mapPointToPdf(ann.points[i - 1].x, ann.points[i - 1].y, pw, ph, totalRot);
-          const p2 = mapPointToPdf(ann.points[i].x, ann.points[i].y, pw, ph, totalRot);
-          pdfPage.drawLine({ start: p1, end: p2, thickness, color, opacity });
+      } else if (ann.type === 'draw' && Array.isArray(ann.points) && ann.points.length >= 1) {
+        const thickness = Math.max(0.5, Number(ann.strokeWidth) || 2.5);
+        const treatAsDot = Boolean(ann.isDot) || isStrokeDot(ann.points, visualSize.vw, visualSize.vh, thickness);
+
+        if (treatAsDot) {
+          // Xournal++ dot bug fix: emit a real filled vector circle instead of a 0-length stroked segment
+          // so every PDF reader (PDFium, PDF.js, Poppler, Acrobat, Preview, Hayro) renders dots reliably.
+          const c = dotCenter(ann.points);
+          const center = mapPointToPdf(c.x, c.y, pw, ph, totalRot);
+          pdfPage.drawCircle({
+            x: center.x,
+            y: center.y,
+            size: Math.max(0.75, thickness * 0.5),
+            color,
+            opacity,
+            borderWidth: 0,
+          });
+        } else {
+          // Pure vector Xournal++-style continuous Bezier/polyline path with Round Cap & Round Join
+          const pdfPts = ann.points.map((p) => mapPointToPdf(p.x, p.y, pw, ph, totalRot));
+          const segs = buildPdfStrokeSegments(pdfPts, Boolean(ann.smoothed));
+          const ops = [pushGraphicsState()];
+          if (opacity < 0.995) {
+            ops.push(setGraphicsState(getStrokeOpacityGState(pdfPage, opacity)));
+          }
+          ops.push(
+            setLineCap(LineCapStyle.Round),
+            setLineJoin(LineJoinStyle.Round),
+            setLineWidth(thickness),
+            setStrokingColor(color),
+            moveTo(pdfPts[0].x, pdfPts[0].y)
+          );
+          for (const seg of segs) {
+            if (seg.type === 'cubic') {
+              ops.push(appendBezierCurve(seg.c1.x, seg.c1.y, seg.c2.x, seg.c2.y, seg.to.x, seg.to.y));
+            } else {
+              ops.push(lineTo(seg.to.x, seg.to.y));
+            }
+          }
+          ops.push(stroke(), popGraphicsState());
+          pdfPage.pushOperators(...ops);
         }
       } else if (ann.type === 'shape') {
         const strokeW = Math.max(1, ann.strokeWidth || 2);
