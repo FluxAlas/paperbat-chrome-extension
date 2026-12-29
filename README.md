@@ -8,11 +8,15 @@ A **100% standalone**, lightweight, 60fps PDF Reader & Vector Stylus Editor Chro
 
 No external desktop app, no native host, no CLI binaries, and no server required — just download and install in Google Chrome on **Linux, Windows, or macOS**.
 
-> **فارسی:** **AlasPDF (بر پایه‌ی Paperbat)** یک اکستنشن **۱۰۰٪ مستقل**، فوق‌سبک و ۶۰ فریم نمایشگر و ویرایشگر PDF برای Google Chrome است — بدون نیاز به نصب هیچ برنامه یا سرور جانبی روی سیستم‌عامل. (زبان پیش‌فرض انگلیسی است و در هر لحظه می‌توانید به فارسی سوئیچ کنید.)
+<div dir="rtl">
+
+> **فارسی:** افزونه‌ی **AlasPDF (بر پایه‌ی Paperbat)** یک نمایشگر و ویرایشگر PDF **صددرصد مستقل**، فوق‌سبک و ۶۰ فریم برای مرورگر Google Chrome است — بدون نیاز به نصب هیچ برنامه یا سرور جانبی روی سیستم‌عامل. (زبان پیش‌فرض انگلیسی است و در هر لحظه می‌توانید به فارسی تغییر دهید.)
+
+</div>
 
 ---
 
-## Features / امکانات
+## Features
 
 - **100% Standalone & Offline** — Runs natively inside Chrome using **PDF.js** (Web Worker + bundled `cmaps/` & `standard_fonts/`) and **pdf-lib**. Zero external binaries, zero `nativeMessaging`, zero background tracking.
 - **Zero-Lag 60fps Virtualized Scrolling** — `IntersectionObserver` viewport windowing, LRU canvas cache (max 7 pages), instant off-screen render cancellation, and GPU-composited smooth zoom.
@@ -101,18 +105,56 @@ npm run release:pack    # Build standalone .zip, signed .crx, Web Store .zip & S
 
 ---
 
+<div dir="rtl">
+
 ## راهنمای سریع نصب و آپدیت (فارسی)
 
-1. فایل `AlasPDF-v*-chrome.zip` را از بخش **Releases** دانلود و اکسترکت کنید (نیازی به Node.js یا Git نیست).
-2. اسکریپت نصب سیستم‌عامل خود را اجرا کنید تا افزونه در پوشه‌ی دائمی نصب شود:
-   - **Linux:** `./install-linux.sh` ← نصب در `~/.local/share/alaspdf/extension`
-   - **Windows:** روی `install-windows.ps1` راست‌کلیک کرده و **Run with PowerShell** را بزنید ← نصب در `%LOCALAPPDATA%\AlasPDF\extension`
-   - **macOS:** `./install-macos.sh` ← نصب در `~/Library/Application Support/AlasPDF/extension`
-3. فقط **یک بار** در Chrome به `chrome://extensions` بروید، **Developer mode** را روشن کنید، روی **Load unpacked** بزنید و پوشه‌ی دائمی بالا را انتخاب کنید؛ سپس در **Details** گزینه‌ی **Allow access to file URLs** را روشن کنید.
-4. **برای آپدیت به نسخه‌های بعدی (بدون از دست رفتن تنظیمات و بدون نیاز به Load unpacked مجدد):**
-   - آنلاین (با یک دستور): `~/.local/share/alaspdf/update.sh` (در ویندوز `update.ps1`)
-   - آفلاین (از فایل ZIP جدید): `~/.local/share/alaspdf/update.sh ~/Downloads/AlasPDF-vX.Y.Z-chrome.zip`
-   - سپس در `chrome://extensions` فقط روی **Reload (↻)** کلیک کنید. (جزئیات کامل در [INSTALL.md](./INSTALL.md))
+### نصب دائمی (یک بار برای همیشه)
+
+1. فایل <code dir="ltr">AlasPDF-v*-chrome.zip</code> را از بخش **Releases** دانلود و اکسترکت کنید (نیازی به Node.js یا Git نیست).
+2. اسکریپت نصب سیستم‌عامل خود را اجرا کنید تا افزونه در یک پوشه‌ی دائمی نصب شود:
+   - **در لینوکس (Linux):** اسکریپت <code dir="ltr">./install-linux.sh</code> را اجرا کنید تا در مسیر <code dir="ltr">~/.local/share/alaspdf/extension</code> نصب شود.
+   - **در ویندوز (Windows):** روی فایل <code dir="ltr">install-windows.ps1</code> راست‌کلیک کرده و گزینه‌ی **Run with PowerShell** را بزنید تا در مسیر <code dir="ltr">%LOCALAPPDATA%\AlasPDF\extension</code> نصب شود.
+   - **در مک (macOS):** اسکریپت <code dir="ltr">./install-macos.sh</code> را اجرا کنید تا در مسیر <code dir="ltr">~/Library/Application Support/AlasPDF/extension</code> نصب شود.
+3. فقط **یک بار** در مرورگر Google Chrome وارد آدرس <code dir="ltr">chrome://extensions</code> شوید، گزینه‌ی **Developer mode** را روشن کنید، روی **Load unpacked** کلیک کرده و پوشه‌ی دائمی بالا را انتخاب کنید؛ سپس در بخش **Details** گزینه‌ی **Allow access to file URLs** را فعال کنید.
+
+### آپدیت آسان به نسخه‌های بعدی
+
+هنگام آپدیت، همه‌ی تنظیمات شما حفظ می‌شود و دیگر نیازی به <code dir="ltr">Load unpacked</code> مجدد نیست. کافی است یکی از دستورات زیر را اجرا کنید و سپس در <code dir="ltr">chrome://extensions</code> روی دکمه‌ی **Reload (↻)** کلیک کنید:
+
+- **آپدیت آنلاین در لینوکس (یک دستور):**
+
+<div dir="ltr">
+
+```bash
+~/.local/share/alaspdf/update.sh
+```
+
+</div>
+
+- **آپدیت آفلاین در لینوکس (از فایل ZIP جدید):**
+
+<div dir="ltr">
+
+```bash
+~/.local/share/alaspdf/update.sh ~/Downloads/AlasPDF-vX.Y.Z-chrome.zip
+```
+
+</div>
+
+- **آپدیت آنلاین در ویندوز (PowerShell):**
+
+<div dir="ltr">
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\AlasPDF\update.ps1"
+```
+
+</div>
+
+راهنمای کامل و مرحله‌به‌مرحله برای همه‌ی سیستم‌عامل‌ها در فایل [INSTALL.md](./INSTALL.md) موجود است.
+
+</div>
 
 ---
 

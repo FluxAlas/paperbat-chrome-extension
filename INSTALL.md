@@ -82,29 +82,96 @@ Open `chrome://extensions` and click **Reload (↻)** on **AlasPDF (based on Pap
 
 ---
 
-## 3. راهنمای کامل نصب و آپدیت به زبان فارسی
+<div dir="rtl">
+
+## ۳. راهنمای کامل نصب و آپدیت به زبان فارسی
 
 این بسته کاملاً مستقل است و **نیازی به نصب Node.js، Git یا هیچ برنامه‌ی جانبی ندارد**.
 
 ### نصب دائمی (یک بار برای همیشه)
-1. فایل `AlasPDF-v*-chrome.zip` را اکسترکت کنید.
+
+1. فایل <code dir="ltr">AlasPDF-v*-chrome.zip</code> را اکسترکت کنید.
 2. اسکریپت نصب سیستم‌عامل خود را اجرا کنید:
-   - **لینوکس:** `./install-linux.sh` ← نصب دائمی در `~/.local/share/alaspdf/extension`
-   - **ویندوز:** راست‌کلیک روی `install-windows.ps1` ← **Run with PowerShell** ← نصب دائمی در `%LOCALAPPDATA%\AlasPDF\extension` (مسیر خودکار کپی می‌شود)
-   - **مک:** `./install-macos.sh` ← نصب دائمی در `~/Library/Application Support/AlasPDF/extension`
-3. در Google Chrome وارد `chrome://extensions` شوید و **Developer mode** (بالا سمت راست) را روشن کنید.
-4. اگر نسخه‌ی قدیمی/تکراری از `Paperbat` یا `AlasPDF` وجود دارد ابتدا **Remove** کنید.
-5. روی **Load unpacked** کلیک کنید و پوشه‌ی دائمی بالا را انتخاب کنید (در لینوکس برای دیدن پوشه‌ی مخفی `.local` کلید `Ctrl+H` را بزنید).
+   - **در لینوکس (Linux):** دستور <code dir="ltr">./install-linux.sh</code> را اجرا کنید تا در مسیر دائمی <code dir="ltr">~/.local/share/alaspdf/extension</code> نصب شود.
+   - **در ویندوز (Windows):** روی فایل <code dir="ltr">install-windows.ps1</code> راست‌کلیک کرده و گزینه‌ی **Run with PowerShell** را بزنید تا در مسیر دائمی <code dir="ltr">%LOCALAPPDATA%\AlasPDF\extension</code> نصب شود (مسیر پوشه خودکار در کلیپ‌بورد کپی می‌شود).
+   - **در مک (macOS):** دستور <code dir="ltr">./install-macos.sh</code> را اجرا کنید تا در مسیر دائمی <code dir="ltr">~/Library/Application Support/AlasPDF/extension</code> نصب شود.
+3. در مرورگر Google Chrome وارد آدرس <code dir="ltr">chrome://extensions</code> شوید و گزینه‌ی **Developer mode** (بالا سمت راست) را روشن کنید.
+4. اگر نسخه‌ی قدیمی یا تکراری از <code dir="ltr">Paperbat</code> یا <code dir="ltr">AlasPDF</code> وجود دارد ابتدا روی **Remove** کلیک کنید.
+5. روی **Load unpacked** کلیک کرده و پوشه‌ی دائمی بالا را انتخاب کنید (در پنجره‌ی انتخاب فایل لینوکس برای دیدن پوشه‌ی مخفی <code dir="ltr">.local</code> کلید <code dir="ltr">Ctrl+H</code> را بزنید).
 6. روی **Details** کلیک کرده و گزینه‌ی **Allow access to file URLs** را روشن کنید تا فایل‌های PDF روی سیستم شما نیز مستقیماً در AlasPDF باز شوند.
 
 ### آپدیت آسان به نسخه‌های بعدی (بدون از دست رفتن تنظیمات)
-به لطف شناسه‌ی دائمی (`afolfnaahenmljpglmaobbagpopjdded`) و پوشه‌ی ثابت نصب، هنگام آپدیت **همه‌ی تنظیمات شما حفظ می‌شود و دیگر نیازی به Load unpacked نیست**:
-- **بررسی نسخه‌ی جدید از داخل اکستنشن:** روی آیکون AlasPDF در نوار ابزار کلیک کرده و گزینه‌ی **Check for updates / بررسی آپدیت** را بزنید.
-- **آپدیت تک‌دستوری آنلاین (با بررسی خودکار SHA-256):**
-  - لینوکس: `~/.local/share/alaspdf/update.sh`
-  - مک: `"$HOME/Library/Application Support/AlasPDF/update.sh"`
-  - ویندوز: `powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\AlasPDF\update.ps1"`
-- **آپدیت آفلاین با فایل ZIP جدید:**
-  - لینوکس: `~/.local/share/alaspdf/update.sh ~/Downloads/AlasPDF-vX.Y.Z-chrome.zip`
-  - یا اکسترکت کردن فایل جدید و اجرای دوباره‌ی `install-linux.sh` / `install-windows.ps1`.
-- در نهایت در `chrome://extensions` یک بار روی **Reload (↻)** کلیک کنید (یا Chrome را بسته و باز کنید).
+
+به لطف شناسه‌ی دائمی (<code dir="ltr">afolfnaahenmljpglmaobbagpopjdded</code>) و پوشه‌ی ثابت نصب، هنگام آپدیت **همه‌ی تنظیمات شما حفظ می‌شود و دیگر نیازی به <code dir="ltr">Load unpacked</code> نیست**. همچنین هر زمان می‌توانید از داخل پاپ‌آپ افزونه روی **Check for updates / بررسی آپدیت** کلیک کنید.
+
+#### روش اول — آپدیت آنلاین با یک دستور (با بررسی خودکار SHA-256)
+
+- **در لینوکس:**
+
+<div dir="ltr">
+
+```bash
+~/.local/share/alaspdf/update.sh
+```
+
+</div>
+
+- **در مک:**
+
+<div dir="ltr">
+
+```bash
+"$HOME/Library/Application Support/AlasPDF/update.sh"
+```
+
+</div>
+
+- **در ویندوز (PowerShell):**
+
+<div dir="ltr">
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\AlasPDF\update.ps1"
+```
+
+</div>
+
+#### روش دوم — آپدیت آفلاین با فایل ZIP جدید
+
+- **در لینوکس:**
+
+<div dir="ltr">
+
+```bash
+~/.local/share/alaspdf/update.sh ~/Downloads/AlasPDF-vX.Y.Z-chrome.zip
+```
+
+</div>
+
+- **در مک:**
+
+<div dir="ltr">
+
+```bash
+"$HOME/Library/Application Support/AlasPDF/update.sh" ~/Downloads/AlasPDF-vX.Y.Z-chrome.zip
+```
+
+</div>
+
+- **در ویندوز (PowerShell):**
+
+<div dir="ltr">
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\AlasPDF\update.ps1" -ZipPath "$env:USERPROFILE\Downloads\AlasPDF-vX.Y.Z-chrome.zip"
+```
+
+</div>
+
+همچنین می‌توانید فایل ZIP جدید را اکسترکت کرده و دوباره اسکریپت <code dir="ltr">install-linux.sh</code>، <code dir="ltr">install-macos.sh</code> یا <code dir="ltr">install-windows.ps1</code> را اجرا کنید تا فایل‌ها درجا به‌روز شوند.
+
+#### مرحله‌ی پایانی پس از آپدیت
+
+در صفحه‌ی <code dir="ltr">chrome://extensions</code> یک بار روی دکمه‌ی **Reload (↻)** کلیک کنید (یا مرورگر Google Chrome را بسته و دوباره باز کنید).
+
+</div>
