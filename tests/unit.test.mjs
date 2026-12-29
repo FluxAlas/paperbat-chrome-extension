@@ -278,6 +278,8 @@ test('Built dist/ bundle is 100% standalone, rebranded to AlasPDF, and CSP-compl
   assert.ok(compareVersions('v0.1.0-alpha.2', 'v0.1.0-alpha.1') > 0);
   assert.ok(compareVersions('v0.1.0-alpha.10', 'v0.1.0-alpha.2') > 0);
   assert.ok(compareVersions('v0.1.0', 'v0.1.0-alpha.2') > 0);
+  assert.ok(compareVersions('v0.1.1-alpha', 'v0.1.0-alpha.5') > 0);
+  assert.ok(compareVersions('v0.1.1', 'v0.1.1-alpha') > 0);
   assert.ok(compareVersions('v0.2.0', 'v0.1.0') > 0);
   assert.equal(compareVersions('v0.1.0-alpha.2', '0.1.0-alpha.2'), 0);
 
