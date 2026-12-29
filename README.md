@@ -31,6 +31,7 @@ No external desktop app, no native host, no CLI binaries, and no server required
   2. **Whole-Stroke Eraser** — Deletes an entire vector stroke on contact (like Microsoft Edge PDF Reader).
 - **Xournal++-Style Select & Move Tool (`G`)** — Drag a marquee box (or click strokes) to select handwritten words, dots, shapes, text, stamps, or images together; drag to move, corner-resize, recolor, duplicate (`Ctrl+D`), nudge with arrow keys, or delete as a group.
 - **True Live Shape Previews** — Circle/Ellipse (`Shift` for perfect circle), Rectangle (`Shift` for square), Line, and Arrow render the real live vector shape as you drag.
+- **Dual Save Modes (Re-Editable In-Place + Flattened Copy)** — **Save (`Ctrl+S`)** writes directly back to the file's own path while keeping every annotation re-editable and erasable whenever you reopen the PDF later (and still 100% viewable in every standard PDF reader!). **Save Copy (`Ctrl+Shift+S`)** exports a brand-new flattened final PDF file.
 - **Standalone In-Browser Pro Tools** — Compress PDF, Export to Word (`.docx` with RTL support) / Markdown (`.md`) / HTML (`.html`) / Plain Text (`.txt`), Diagonal Watermark (EN & FA), Bates / Headers / Page Numbers, Sanitize Metadata, Offline Extractive Summary, Print Preflight Audit (0–100), Signature Studio (Draw / Type / Photo Cutout), Organize Pages, AcroForm filling, Bookmarks, and Find (`Ctrl+F`).
 
 ---

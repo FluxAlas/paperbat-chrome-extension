@@ -5,6 +5,9 @@
 import {
   PDFDocument,
   PDFName,
+  PDFBool,
+  PDFArray,
+  decodePDFRawStream,
   StandardFonts,
   LineCapStyle,
   LineJoinStyle,
@@ -23,6 +26,10 @@ import {
   stroke,
 } from 'pdf-lib';
 import { isStrokeDot, dotCenter, buildPdfStrokeSegments } from './inkEngine.js';
+
+const ALASPDF_OVERLAY_KEY = PDFName.of('AlasPDFOverlay');
+const ALASPDF_STATE_KEY = PDFName.of('AlasPDFState');
+const ALASPDF_SCHEMA_VERSION = 1;
 
 export function hexToRgb(hex, fallback = '#1473e6') {
   const raw = String(hex || fallback).trim().replace(/^#/, '');
@@ -179,7 +186,72 @@ function drawArrowHead(page, tipX, tipY, fromX, fromY, size, color) {
   page.drawLine({ start: { x: tipX, y: tipY }, end: { x: x2, y: y2 }, thickness: Math.max(1.5, size * 0.18), color });
 }
 
-export async function savePdf({ sourcePdfBuffers, store, renderTextToPng = defaultBrowserRenderTextToPng }) {
+function isAlasOverlayStream(context, refOrObj) {
+  const obj = context.lookup(refOrObj);
+  return Boolean(obj && obj.dict && obj.dict.get(ALASPDF_OVERLAY_KEY) === PDFBool.True);
+}
+
+/**
+ * Inspects a PDF buffer for embedded AlasPDF editable annotation state.
+ * If found, strips only the tagged `/AlasPDFOverlay` content streams from every page so
+ * the caller receives the spotless original base PDF plus the live JSON annotations
+ * (ready to erase, move, resize, edit, and re-save without double-rendering or file bloat).
+ */
+export async function extractEditableStateFromPdf(pdfBytes) {
+  const arr = pdfBytes instanceof Uint8Array ? pdfBytes : new Uint8Array(pdfBytes);
+  try {
+    const pdfDoc = await PDFDocument.load(arr, { ignoreEncryption: false, updateMetadata: false });
+    if (!pdfDoc.catalog.has(ALASPDF_STATE_KEY)) {
+      return { hasEditableState: false, cleanBytes: arr, pages: [] };
+    }
+
+    const rawState = pdfDoc.catalog.lookup(ALASPDF_STATE_KEY);
+    if (!rawState || typeof rawState.contents === 'undefined') {
+      return { hasEditableState: false, cleanBytes: arr, pages: [] };
+    }
+
+    const decodedBytes = decodePDFRawStream(rawState).decode();
+    const payload = JSON.parse(new TextDecoder('utf-8').decode(decodedBytes));
+    if (!payload || payload.app !== 'AlasPDF' || !Array.isArray(payload.pages)) {
+      return { hasEditableState: false, cleanBytes: arr, pages: [] };
+    }
+
+    for (const page of pdfDoc.getPages()) {
+      const contents = page.node.Contents();
+      if (!contents) continue;
+      if (contents instanceof PDFArray) {
+        for (let i = contents.size() - 1; i >= 0; i--) {
+          if (isAlasOverlayStream(pdfDoc.context, contents.get(i))) {
+            contents.remove(i);
+          }
+        }
+        if (contents.size() === 0) {
+          page.node.delete(PDFName.of('Contents'));
+        }
+      } else if (isAlasOverlayStream(pdfDoc.context, contents)) {
+        page.node.delete(PDFName.of('Contents'));
+      }
+    }
+
+    pdfDoc.catalog.delete(ALASPDF_STATE_KEY);
+    const cleanBytes = await pdfDoc.save({ updateFieldAppearances: false });
+    return {
+      hasEditableState: true,
+      cleanBytes: cleanBytes instanceof Uint8Array ? cleanBytes : new Uint8Array(cleanBytes),
+      pages: payload.pages,
+    };
+  } catch {
+    // Encrypted or non-AlasPDF document: leave original bytes completely untouched
+    return { hasEditableState: false, cleanBytes: arr, pages: [] };
+  }
+}
+
+export async function savePdf({
+  sourcePdfBuffers,
+  store,
+  renderTextToPng = defaultBrowserRenderTextToPng,
+  editable = true,
+}) {
   const outDoc = await PDFDocument.create();
   const loadedSources = [];
   for (const buf of sourcePdfBuffers) {
@@ -232,6 +304,8 @@ export async function savePdf({ sourcePdfBuffers, store, renderTextToPng = defau
   outDoc.setCreator('AlasPDF (based on Paperbat)');
   outDoc.setProducer('AlasPDF (based on Paperbat)');
 
+  const editablePages = [];
+
   for (const pageEntry of store.pages) {
     let pdfPage;
     let totalRot = 0;
@@ -255,6 +329,44 @@ export async function savePdf({ sourcePdfBuffers, store, renderTextToPng = defau
       ? { vw: ph, vh: pw }
       : { vw: pw, vh: ph };
     const annotations = store.getAnnotations(pageEntry.id);
+
+    if (editable) {
+      editablePages.push({
+        pageIndex: editablePages.length,
+        annotations: JSON.parse(JSON.stringify(annotations)),
+      });
+      if (annotations.length > 0) {
+        // Record the page's original base content stream refs before pdf-lib adds any wrapper or overlay streams.
+        const origContents = pdfPage.node.Contents();
+        const origRefs = new Set();
+        if (origContents instanceof PDFArray) {
+          for (let i = 0; i < origContents.size(); i++) origRefs.add(origContents.get(i));
+        } else if (origContents) {
+          origRefs.add(origContents);
+        }
+
+        // Let pdf-lib isolate base streams (q...Q) and create a fresh overlay stream, then tag every newly
+        // added stream with `/AlasPDFOverlay true` so reopening strips them cleanly with zero stream buildup.
+        pdfPage.getContentStream(false);
+        const updatedContents = pdfPage.node.Contents();
+        if (updatedContents instanceof PDFArray) {
+          for (let i = 0; i < updatedContents.size(); i++) {
+            const ref = updatedContents.get(i);
+            if (!origRefs.has(ref)) {
+              const streamObj = outDoc.context.lookup(ref);
+              if (streamObj && streamObj.dict) {
+                streamObj.dict.set(ALASPDF_OVERLAY_KEY, PDFBool.True);
+              }
+            }
+          }
+        } else if (updatedContents && !origRefs.has(updatedContents)) {
+          const streamObj = outDoc.context.lookup(updatedContents);
+          if (streamObj && streamObj.dict) {
+            streamObj.dict.set(ALASPDF_OVERLAY_KEY, PDFBool.True);
+          }
+        }
+      }
+    }
 
     for (const ann of annotations) {
       const color = hexToRgb(ann.color || '#f59e0b');
@@ -508,6 +620,19 @@ export async function savePdf({ sourcePdfBuffers, store, renderTextToPng = defau
     } catch {
       // PDF has no interactive AcroForm
     }
+  }
+
+  if (editable) {
+    const payload = {
+      schema: ALASPDF_SCHEMA_VERSION,
+      app: 'AlasPDF',
+      pages: editablePages,
+    };
+    const stateBytes = new TextEncoder().encode(JSON.stringify(payload));
+    const stateStream = outDoc.context.flateStream(stateBytes);
+    outDoc.catalog.set(ALASPDF_STATE_KEY, outDoc.context.register(stateStream));
+  } else {
+    outDoc.catalog.delete(ALASPDF_STATE_KEY);
   }
 
   return await outDoc.save();

@@ -10,7 +10,7 @@ import zlib from 'node:zlib';
 import { PDFDocument, PDFName } from 'pdf-lib';
 
 import { AnnotationStore } from '../src/viewer/annotationStore.js';
-import { savePdf, isWinAnsiSafe, mapPointToPdf } from '../src/viewer/pdfSaver.js';
+import { savePdf, extractEditableStateFromPdf, isWinAnsiSafe, mapPointToPdf } from '../src/viewer/pdfSaver.js';
 import { STRINGS, t as getStrings } from '../src/i18n/strings.js';
 import { compareVersions } from '../src/versionUtils.js';
 import {
@@ -245,6 +245,10 @@ test('Built dist/ bundle is 100% standalone, rebranded to AlasPDF, and CSP-compl
   assert.match(viewerCss, /\[data-tool="draw"\][^}]*cursor:\s*url\("data:image\/svg\+xml/s, 'Draw tool must use custom pencil SVG cursor');
   assert.match(viewerCss, /\[data-tool="highlight"\][^}]*cursor:\s*url\("data:image\/svg\+xml/s, 'Highlight tool must use custom highlighter SVG cursor');
   assert.match(viewerCss, /:not\(\[data-tool="select"\]\):not\(\[data-tool="select-region"\]\)[^{]*\{[^}]*pointer-events:\s*none\s*!important/s, 'Non-select tools must isolate child pointer-events & cursor');
+
+  // Verify dual Save buttons (Editable Save + Save Copy) exist in viewer.html
+  assert.match(viewerHtml, /id="btn-save"/i, 'Missing default Save button');
+  assert.match(viewerHtml, /id="btn-save-copy"/i, 'Missing Save Copy button');
 
   // Verify English is default UI language & update checker exists in popup
   assert.match(viewerHtml, /<html\s+lang="en"\s+dir="ltr">/i, 'viewer.html must default to English (en/ltr)');
@@ -614,6 +618,116 @@ test('Universal Eraser: erases Underline, Strikeout, Box Highlight, Circle/Rect/
   assert.equal(eraseStrokes([objs[3]], { x: 0.6, y: 0.32 }, { x: 0.6, y: 0.32 }, 12, 'partial', vw, vh).annotations.length, 0);
   assert.equal(eraseStrokes([objs[4]], { x: 0.2, y: 0.57 }, { x: 0.2, y: 0.57 }, 12, 'partial', vw, vh).annotations.length, 0);
   assert.equal(eraseStrokes([objs[5]], { x: 0.6, y: 0.54 }, { x: 0.6, y: 0.54 }, 12, 'partial', vw, vh).annotations.length, 0);
+});
+
+test('Editable Save (Ctrl+S) vs Save Copy (Ctrl+Shift+S): reopen, erase old ink, re-save cleanly without ghost ink or stream bloat', async () => {
+  // 1) Create a clean base PDF with original text
+  const baseDoc = await PDFDocument.create();
+  const basePage = baseDoc.addPage([600, 800]);
+  basePage.drawText('ORIGINAL_BASE_TEXT', { x: 60, y: 720, size: 16 });
+  const baseBytes = await baseDoc.save();
+  const baseTextHex = Buffer.from('ORIGINAL_BASE_TEXT').toString('hex').toUpperCase();
+
+  // 2) Draw pen stroke, highlighter, circle, and underline onto page 1
+  const store1 = new AnnotationStore();
+  store1.loadDocument([{ sourceDocIndex: 0, sourcePageIndex: 0, widthPt: 600, heightPt: 800 }]);
+  const p1 = store1.pages[0].id;
+  store1.addAnnotation(p1, {
+    id: 'pen-1',
+    type: 'draw',
+    color: '#e11d48',
+    strokeWidth: 3,
+    smoothed: true,
+    points: [{ x: 0.1, y: 0.2 }, { x: 0.5, y: 0.2 }, { x: 0.9, y: 0.2 }],
+  });
+  store1.addAnnotation(p1, {
+    id: 'hl-1',
+    type: 'draw',
+    isHighlighter: true,
+    color: '#fde047',
+    opacity: 0.4,
+    strokeWidth: 16,
+    smoothed: true,
+    points: [{ x: 0.1, y: 0.5 }, { x: 0.5, y: 0.5 }, { x: 0.9, y: 0.5 }],
+  });
+  store1.addAnnotation(p1, {
+    id: 'circle-1',
+    type: 'shape',
+    shape: 'ellipse',
+    x: 0.2,
+    y: 0.65,
+    w: 0.3,
+    h: 0.2,
+    color: '#1473e6',
+    strokeWidth: 2.5,
+  });
+  store1.addAnnotation(p1, {
+    id: 'u-1',
+    type: 'underline',
+    color: '#16a34a',
+    strokeWidth: 2,
+    rects: [{ x: 0.1, y: 0.9, w: 0.6, h: 0.02 }],
+  });
+
+  // 3) Default Editable Save (editable: true)
+  const savedEditable1 = await savePdf({ sourcePdfBuffers: [baseBytes], store: store1, editable: true });
+  const loadedEdit1 = await PDFDocument.load(savedEditable1, { updateMetadata: false });
+  assert.equal(loadedEdit1.catalog.has(PDFName.of('AlasPDFState')), true, 'Editable PDF must embed /AlasPDFState');
+  const streamEdit1 = extractDecompressedPageStreams(loadedEdit1, 0);
+  assert.match(streamEdit1, new RegExp(`<${baseTextHex}>\\s*Tj`), 'Base text must remain visible');
+  assert.match(streamEdit1, /\/GS_PB_A40_M gs/, 'Highlighter must be visibly rendered for external PDF readers');
+
+  // 4) Reopen in AlasPDF: cleanBytes strips overlay without touching base text; all 4 annotations restore live
+  const reopened1 = await extractEditableStateFromPdf(savedEditable1);
+  assert.equal(reopened1.hasEditableState, true);
+  assert.equal(reopened1.pages.length, 1);
+  assert.equal(reopened1.pages[0].annotations.length, 4);
+
+  const cleanDoc1 = await PDFDocument.load(reopened1.cleanBytes, { updateMetadata: false });
+  assert.equal(cleanDoc1.catalog.has(PDFName.of('AlasPDFState')), false);
+  const cleanStream1 = extractDecompressedPageStreams(cleanDoc1, 0);
+  assert.match(cleanStream1, new RegExp(`<${baseTextHex}>\\s*Tj`), 'Clean base PDF must preserve original text');
+  assert.doesNotMatch(cleanStream1, /\/GS_PB_A40_M gs/, 'Clean base PDF must NOT contain ghost overlay strokes');
+
+  // 5) Restore into a fresh AnnotationStore, ERASE previously saved pen-1 & circle-1, and re-save!
+  const store2 = new AnnotationStore();
+  store2.loadDocument([{ sourceDocIndex: 0, sourcePageIndex: 0, widthPt: 600, heightPt: 800 }]);
+  const p2 = store2.pages[0].id;
+  assert.equal(store2.restoreEditableAnnotations(reopened1.pages), 4);
+  assert.equal(store2.isDirty, false, 'Restoring saved annotations must not mark file dirty');
+
+  // Erase pen-1 (at y=0.2) and circle-1 (top ring at x=0.35, y=0.65) in whole-stroke mode
+  let afterErase = eraseStrokes(store2.getAnnotations(p2), { x: 0.5, y: 0.19 }, { x: 0.5, y: 0.21 }, 14, 'stroke', 600, 800);
+  assert.equal(afterErase.changed, true);
+  afterErase = eraseStrokes(afterErase.annotations, { x: 0.35, y: 0.64 }, { x: 0.35, y: 0.66 }, 14, 'stroke', 600, 800);
+  assert.equal(afterErase.changed, true);
+  store2.replacePageAnnotations(p2, afterErase.annotations, true);
+  assert.equal(store2.getAnnotations(p2).length, 2);
+
+  const savedEditable2 = await savePdf({ sourcePdfBuffers: [reopened1.cleanBytes], store: store2, editable: true });
+  const reopened2 = await extractEditableStateFromPdf(savedEditable2);
+  assert.equal(reopened2.hasEditableState, true);
+  assert.deepEqual(
+    reopened2.pages[0].annotations.map((a) => a.id).sort(),
+    ['hl-1', 'u-1'],
+    'Erased annotations must stay permanently deleted after re-save & reopen'
+  );
+
+  // Verify no content-stream buildup across multiple editable save/reopen cycles
+  const cleanDoc2 = await PDFDocument.load(reopened2.cleanBytes, { updateMetadata: false });
+  const c1 = cleanDoc1.getPages()[0].node.Contents();
+  const c2 = cleanDoc2.getPages()[0].node.Contents();
+  const sizeOf = (c) => (c && typeof c.size === 'function' ? c.size() : c ? 1 : 0);
+  assert.equal(sizeOf(c2), sizeOf(c1), 'Repeated editable saves must not accumulate orphan wrapper streams');
+
+  // 6) Secondary Save Copy (editable: false): brand-new flattened PDF with NO /AlasPDFState
+  const savedCopy = await savePdf({ sourcePdfBuffers: [reopened1.cleanBytes], store: store2, editable: false });
+  const copyExtract = await extractEditableStateFromPdf(savedCopy);
+  assert.equal(copyExtract.hasEditableState, false, 'Save Copy must produce a clean flattened PDF without AlasPDFState');
+  const copyDoc = await PDFDocument.load(savedCopy, { updateMetadata: false });
+  const copyStream = extractDecompressedPageStreams(copyDoc, 0);
+  assert.match(copyStream, new RegExp(`<${baseTextHex}>\\s*Tj`));
+  assert.match(copyStream, /\/GS_PB_A40_M gs/, 'Flattened Save Copy must still visually bake remaining annotations');
 });
 
 test('Standalone Browser Pro Tools: DOCX, MD, HTML, TXT, Summary, Watermark, Bates, Sanitize, Compress & Preflight', async () => {

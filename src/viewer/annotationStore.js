@@ -120,6 +120,27 @@ export class AnnotationStore {
     this._emit('load');
   }
 
+  restoreEditableAnnotations(pagesData) {
+    if (!Array.isArray(pagesData)) return 0;
+    let total = 0;
+    for (let i = 0; i < pagesData.length; i++) {
+      const entry = pagesData[i];
+      const idx = typeof entry?.pageIndex === 'number' ? entry.pageIndex : i;
+      const page = this.pages[idx];
+      if (!page || !Array.isArray(entry?.annotations) || !entry.annotations.length) continue;
+      this.annotationsByPage[page.id] = entry.annotations.map((ann) => ({
+        ...deepClone(ann),
+        id: ann.id || makeId('ann'),
+      }));
+      total += entry.annotations.length;
+    }
+    this.undoStack = [];
+    this.redoStack = [];
+    this.isDirty = false;
+    this._emit('restore');
+    return total;
+  }
+
   appendSourcePages(newPages) {
     this.pushSnapshot();
     for (const p of newPages) {
