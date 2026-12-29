@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Paperbat Studio</title>
+  <link rel="icon" type="image/png" href="icons/icon-32.png" />
+  <link rel="stylesheet" href="viewer.css" />
+</head>
+<body>
+  <div id="app" class="studio-root">
+    <!-- Top Studio Chrome Bar -->
+    <header class="topbar">
+      <div class="topbar-group">
+        <button type="button" class="icon-btn" id="btn-toggle-left" title="Sidebar">☰</button>
+        <div class="brand-pill">
+          <img src="icons/icon-32.png" alt="Paperbat" width="20" height="20" />
+          <span class="brand-title">Paperbat</span>
+        </div>
+        <button type="button" class="top-btn" id="btn-open-file" title="Ctrl+O">📂</button>
+        <span class="file-name" id="file-name">Paperbat Studio</span>
+        <span class="dirty-dot hidden" id="dirty-dot" title="Unsaved">●</span>
+      </div>
+
+      <div class="topbar-group center-nav">
+        <button type="button" class="icon-btn" id="btn-prev-page" title="Prev">‹</button>
+        <div class="page-jump">
+          <input type="number" id="page-input" min="1" value="1" aria-label="Page" />
+          <span class="page-sep">/</span>
+          <span id="page-total">0</span>
+        </div>
+        <button type="button" class="icon-btn" id="btn-next-page" title="Next">›</button>
+
+        <span class="divider"></span>
+
+        <button type="button" class="icon-btn" id="btn-zoom-out" title="Ctrl+-">−</button>
+        <span class="zoom-label" id="zoom-label">100%</span>
+        <button type="button" class="icon-btn" id="btn-zoom-in" title="Ctrl+=">+</button>
+        <button type="button" class="top-btn" id="btn-fit-width">Fit W</button>
+        <button type="button" class="top-btn" id="btn-fit-page">Fit P</button>
+      </div>
+
+      <div class="topbar-group">
+        <span class="host-pill offline" id="native-pill">...</span>
+        <button type="button" class="icon-btn" id="btn-find" title="Ctrl+F">🔍</button>
+        <button type="button" class="icon-btn" id="btn-invert" title="Night PDF">◐</button>
+        <button type="button" class="icon-btn" id="btn-theme" title="Theme">☀</button>
+        <div class="lang-switch" id="lang-switch" role="group" aria-label="Language">
+          <button type="button" class="lang-opt" data-lang="fa">فارسی</button>
+          <button type="button" class="lang-opt" data-lang="en">EN</button>
+        </div>
+        <button type="button" class="top-btn" id="btn-desktop">Desktop</button>
+        <button type="button" class="top-btn" id="btn-print" title="Ctrl+P">🖨</button>
+        <button type="button" class="primary-top-btn" id="btn-save" title="Ctrl+S">Save</button>
+        <button type="button" class="icon-btn" id="btn-cmd-palette" title="Ctrl+K">⌘</button>
+        <button type="button" class="icon-btn" id="btn-bypass" title="Chrome Viewer">↗</button>
+        <button type="button" class="icon-btn" id="btn-toggle-right" title="Right Panel">◨</button>
+      </div>
+    </header>
+
+    <!-- Acrobat-style Editing Toolbar -->
+    <nav class="editbar" id="editbar" aria-label="Editor tools">
+      <div class="tool-group">
+        <button type="button" class="tool-btn active" data-tool="select" title="Select (V)">↖ <span data-i18n="tools.select">Select</span></button>
+        <button type="button" class="tool-btn" data-tool="hand" title="Hand (H)">✋ <span data-i18n="tools.hand">Hand</span></button>
+      </div>
+      <span class="divider"></span>
+      <div class="tool-group">
+        <button type="button" class="tool-btn" data-tool="highlight" title="Highlight (U)">🖍 <span data-i18n="tools.highlight">Highlight</span></button>
+        <button type="button" class="tool-btn" data-tool="underline" title="Underline"><u>U</u> <span data-i18n="tools.underline">Underline</span></button>
+        <button type="button" class="tool-btn" data-tool="strikeout" title="Strikeout"><s>S</s> <span data-i18n="tools.strikeout">Strike</span></button>
+        <button type="button" class="tool-btn" data-tool="text" title="Add Text (T)">T <span data-i18n="tools.text">Text</span></button>
+        <button type="button" class="tool-btn" data-tool="note" title="Sticky Note (S)">📝 <span data-i18n="tools.note">Note</span></button>
+        <button type="button" class="tool-btn" data-tool="draw" title="Draw (D)">✎ <span data-i18n="tools.draw">Draw</span></button>
+      </div>
+      <span class="divider"></span>
+      <div class="tool-group">
+        <button type="button" class="tool-btn" data-tool="rect" id="btn-tool-rect" title="Rectangle">▭</button>
+        <button type="button" class="tool-btn" data-tool="ellipse" id="btn-tool-ellipse" title="Ellipse">◯</button>
+        <button type="button" class="tool-btn" data-tool="line" id="btn-tool-line" title="Line">╱</button>
+        <button type="button" class="tool-btn" data-tool="arrow" id="btn-tool-arrow" title="Arrow">↗</button>
+        <button type="button" class="tool-btn danger-tool" data-tool="redact" title="Redact (R)">■ <span data-i18n="tools.redact">Redact</span></button>
+      </div>
+      <span class="divider"></span>
+      <div class="tool-group">
+        <button type="button" class="tool-btn" id="btn-tool-signature">✍ <span data-i18n="tools.signature">Sign</span></button>
+        <button type="button" class="tool-btn" id="btn-tool-image">🖼 <span data-i18n="tools.image">Image</span></button>
+        <button type="button" class="tool-btn" id="btn-tool-stamp">🔖 <span data-i18n="tools.stamp">Stamp</span></button>
+        <button type="button" class="tool-btn" id="btn-tool-organize">⊞ <span data-i18n="tools.organize">Organize</span></button>
+      </div>
+      <span class="divider"></span>
+      <div class="tool-group style-controls">
+        <input type="color" id="tool-color" value="#f59e0b" title="Color" />
+        <select id="tool-stroke" title="Stroke / Font size">
+          <option value="1.5">1.5px</option>
+          <option value="2.5" selected>2.5px</option>
+          <option value="4">4px</option>
+          <option value="7">7px</option>
+        </select>
+        <select id="tool-font-size" title="Font Size">
+          <option value="12">12pt</option>
+          <option value="15" selected>15pt</option>
+          <option value="18">18pt</option>
+          <option value="24">24pt</option>
+          <option value="32">32pt</option>
+        </select>
+      </div>
+      <span class="divider"></span>
+      <div class="tool-group">
+        <button type="button" class="icon-btn" id="btn-undo" title="Ctrl+Z" disabled>↶</button>
+        <button type="button" class="icon-btn" id="btn-redo" title="Ctrl+Y" disabled>↷</button>
+        <button type="button" class="icon-btn" id="btn-rot-ccw" title="Rotate CCW">⟲</button>
+        <button type="button" class="icon-btn" id="btn-rot-cw" title="Rotate CW">⟳</button>
+      </div>
+    </nav>
+
+    <!-- Floating Find Bar -->
+    <div class="find-bar hidden" id="find-bar">
+      <input type="text" id="find-input" class="text-input" dir="auto" />
+      <span class="find-count" id="find-count"></span>
+      <button type="button" class="icon-btn" id="find-prev">‹</button>
+      <button type="button" class="icon-btn" id="find-next">›</button>
+      <button type="button" class="icon-btn" id="find-close">×</button>
+    </div>
+
+    <!-- Main 3-column Studio Workspace -->
+    <div class="workspace">
+      <!-- Left Sidebar -->
+      <aside class="sidebar left-sidebar" id="left-sidebar">
+        <div class="sidebar-tabs">
+          <button type="button" class="stab active" data-left-tab="thumbs" id="ltab-thumbs">Pages</button>
+          <button type="button" class="stab" data-left-tab="bookmarks" id="ltab-bookmarks">Bookmarks</button>
+          <button type="button" class="stab" data-left-tab="preflight" id="ltab-preflight">Preflight</button>
+        </div>
+        <div class="sidebar-body">
+          <div class="spane" id="lpane-thumbs"></div>
+          <div class="spane hidden" id="lpane-bookmarks"></div>
+          <div class="spane hidden" id="lpane-preflight">
+            <button type="button" class="btn-primary full" id="btn-run-preflight">Run Print Preflight</button>
+            <div id="preflight-output" class="report-box"></div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Center Virtualized PDF Viewport -->
+      <main class="viewport-wrap">
+        <div class="loading-bar hidden" id="loading-bar">
+          <span class="spinner"></span>
+          <span id="loading-text">Loading...</span>
+        </div>
+
+        <div class="error-banner hidden" id="error-banner">
+          <div id="error-message"></div>
+          <div class="error-actions">
+            <button type="button" class="btn-primary" id="btn-err-pick">Open PDF</button>
+            <button type="button" class="btn-ghost" id="btn-err-bypass">Chrome Viewer</button>
+          </div>
+        </div>
+
+        <section class="welcome-screen" id="welcome-screen">
+          <div class="welcome-card">
+            <img src="icons/icon-128.png" alt="Paperbat" width="76" height="76" />
+            <h1 id="welcome-title">Paperbat Studio</h1>
+            <p id="welcome-sub"></p>
+            <button type="button" class="btn-primary lg" id="btn-welcome-open">Open PDF</button>
+            <div class="welcome-hint" id="welcome-hint"></div>
+            <div class="welcome-tip" id="welcome-tip"></div>
+          </div>
+        </section>
+
+        <div class="pdf-scroll-container hidden" id="pdf-scroll-container" dir="ltr">
+          <div class="pdf-pages" id="pdf-pages" dir="ltr"></div>
+        </div>
+      </main>
+
+      <!-- Right Sidebar -->
+      <aside class="sidebar right-sidebar" id="right-sidebar">
+        <div class="sidebar-tabs">
+          <button type="button" class="stab active" data-right-tab="pro" id="rtab-pro">Pro Tools</button>
+          <button type="button" class="stab" data-right-tab="comments" id="rtab-comments">Comments</button>
+          <button type="button" class="stab" data-right-tab="props" id="rtab-props">Properties</button>
+        </div>
+        <div class="sidebar-body">
+          <!-- Paperbat Pro Tools (Native CLI powered) -->
+          <div class="spane" id="rpane-pro">
+            <div class="pro-offline-note hidden" id="pro-offline-note"></div>
+
+            <div class="pro-card">
+              <div class="pro-card-title" id="lbl-pro-compress">Compress PDF</div>
+              <select id="pro-compress-preset" class="text-input">
+                <option value="light" id="opt-light">Light</option>
+                <option value="balanced" selected id="opt-balanced">Balanced</option>
+                <option value="extreme" id="opt-extreme">Extreme</option>
+              </select>
+              <button type="button" class="btn-primary full" id="btn-pro-compress">Compress</button>
+            </div>
+
+            <div class="pro-card">
+              <div class="pro-card-title" id="lbl-pro-export">Export</div>
+              <div class="pro-grid-3">
+                <button type="button" class="btn-ghost" id="btn-pro-docx">Word</button>
+                <button type="button" class="btn-ghost" id="btn-pro-md">MD</button>
+                <button type="button" class="btn-ghost" id="btn-pro-html">HTML</button>
+              </div>
+            </div>
+
+            <div class="pro-card">
+              <div class="pro-card-title" id="lbl-pro-ocr">Offline OCR</div>
+              <div class="pro-row">
+                <input type="text" id="pro-ocr-lang" class="text-input" value="auto" placeholder="auto / eng / fas" />
+                <input type="number" id="pro-ocr-dpi" class="text-input narrow" value="220" min="100" max="400" />
+              </div>
+              <button type="button" class="btn-ghost full" id="btn-pro-ocr">Run OCR</button>
+            </div>
+
+            <div class="pro-card">
+              <div class="pro-card-title" id="lbl-pro-protect">AES-256 Security</div>
+              <input type="password" id="pro-protect-pass" class="text-input" placeholder="Password" />
+              <div class="pro-grid-2">
+                <button type="button" class="btn-ghost" id="btn-pro-protect">Encrypt</button>
+                <button type="button" class="btn-ghost" id="btn-pro-unlock">Unlock</button>
+              </div>
+            </div>
+
+            <div class="pro-card">
+              <div class="pro-card-title" id="lbl-pro-wm">Watermark</div>
+              <input type="text" id="pro-wm-text" class="text-input" placeholder="CONFIDENTIAL" />
+              <button type="button" class="btn-ghost full" id="btn-pro-wm">Apply Watermark</button>
+            </div>
+
+            <div class="pro-card">
+              <div class="pro-card-title" id="lbl-pro-bates">Bates &amp; Page Numbers</div>
+              <input type="text" id="pro-bates-prefix" class="text-input" placeholder="EXH-" />
+              <input type="text" id="pro-bates-header" class="text-input" placeholder="Header" />
+              <input type="text" id="pro-bates-footer" class="text-input" placeholder="Footer" />
+              <label class="check-row"><input type="checkbox" id="pro-bates-pagenums" checked /> <span id="lbl-bates-pn">Page numbers</span></label>
+              <button type="button" class="btn-ghost full" id="btn-pro-bates">Apply</button>
+            </div>
+
+            <div class="pro-card">
+              <div class="pro-card-title" id="lbl-pro-sanitize">Privacy &amp; Summary</div>
+              <div class="pro-grid-2">
+                <button type="button" class="btn-ghost" id="btn-pro-sanitize">Sanitize</button>
+                <button type="button" class="btn-ghost" id="btn-pro-summary">Summary</button>
+              </div>
+              <div id="summary-output" class="report-box"></div>
+            </div>
+          </div>
+
+          <!-- Comments / Annotations Panel -->
+          <div class="spane hidden" id="rpane-comments"></div>
+
+          <!-- Properties Panel -->
+          <div class="spane hidden" id="rpane-props">
+            <div class="prop-group">
+              <label for="prop-title" id="lbl-prop-title">Title</label>
+              <input type="text" id="prop-title" class="text-input" dir="auto" />
+            </div>
+            <div class="prop-group">
+              <label for="prop-author" id="lbl-prop-author">Author</label>
+              <input type="text" id="prop-author" class="text-input" dir="auto" />
+            </div>
+            <div class="prop-group">
+              <label for="prop-subject" id="lbl-prop-subject">Subject</label>
+              <input type="text" id="prop-subject" class="text-input" dir="auto" />
+            </div>
+            <div class="prop-group">
+              <label for="prop-keywords" id="lbl-prop-keywords">Keywords</label>
+              <input type="text" id="prop-keywords" class="text-input" dir="auto" />
+            </div>
+            <button type="button" class="btn-primary full" id="btn-props-apply">Update Properties</button>
+            <div class="prop-stats" id="prop-stats"></div>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Hidden File Inputs -->
+    <input type="file" id="file-open-input" accept="application/pdf,.pdf" hidden />
+    <input type="file" id="image-insert-input" accept="image/png,image/jpeg,image/webp" hidden />
+
+    <!-- Password Modal -->
+    <div class="modal-backdrop hidden" id="password-modal">
+      <div class="modal-card small-modal">
+        <div class="modal-header">
+          <h3 id="pw-title">Password Required</h3>
+        </div>
+        <p id="pw-prompt" class="modal-desc"></p>
+        <input type="password" id="pw-input" class="text-input" />
+        <div class="pw-error hidden" id="pw-error"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost" id="pw-cancel">Cancel</button>
+          <button type="button" class="btn-primary" id="pw-submit">Open</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Stamp Picker Modal -->
+    <div class="modal-backdrop hidden" id="stamp-modal">
+      <div class="modal-card small-modal">
+        <div class="modal-header">
+          <h3 id="stamp-title">Choose Stamp</h3>
+          <button type="button" class="icon-close" id="stamp-close">×</button>
+        </div>
+        <div class="stamp-presets" id="stamp-presets"></div>
+        <div class="pro-row">
+          <input type="text" id="stamp-custom-text" class="text-input" dir="auto" />
+          <input type="color" id="stamp-custom-color" value="#e11d48" />
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn-primary" id="stamp-apply">Place Stamp</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Command Palette (Ctrl+K) -->
+    <div class="modal-backdrop hidden" id="cmd-modal">
+      <div class="modal-card cmd-card">
+        <input type="text" id="cmd-input" class="text-input cmd-input" dir="auto" />
+        <div class="cmd-list" id="cmd-list"></div>
+      </div>
+    </div>
+
+    <!-- Toast Container -->
+    <div class="toast-stack" id="toast-stack"></div>
+  </div>
+
+  <script type="module" src="viewer.js"></script>
+</body>
+</html>

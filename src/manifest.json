@@ -1,0 +1,54 @@
+{
+  "manifest_version": 3,
+  "name": "Paperbat Studio — PDF Reader & Editor",
+  "short_name": "Paperbat",
+  "version": "1.1.6",
+  "description": "Lightweight 60fps PDF Reader & Acrobat-style Editor modeled on Paperbat, with native Paperbat CLI tools.",
+  "permissions": [
+    "tabs",
+    "webRequest",
+    "storage",
+    "downloads",
+    "contextMenus",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Paperbat Studio",
+    "default_icon": {
+      "32": "icons/icon-32.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "icons": {
+    "32": "icons/icon-32.png",
+    "128": "icons/icon-128.png",
+    "256": "icons/icon-256.png"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self';"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "viewer.html",
+        "viewer.css",
+        "viewer.js",
+        "pdf.worker.min.mjs",
+        "cmaps/*",
+        "standard_fonts/*",
+        "icons/*"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
+    }
+  ]
+}
