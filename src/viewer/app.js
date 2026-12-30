@@ -138,6 +138,10 @@ class AlasPdfViewerApp {
       pagesContainer: this.pagesContainer,
       store: this.store,
       onPageChange: (cur, total) => this._onPageChange(cur, total),
+      onBeforeRebuildSlots: () => {
+        this.overlay.clearSelection();
+        this.overlay.clearSlots();
+      },
       onSlotReady: (pageId, overlayEl) => this.overlay.registerSlot(pageId, overlayEl),
       onPageVisible: (pageId) => this.overlay.ensurePageRendered(pageId),
       onPageEvict: (pageId) => this.overlay.evictPageCanvas(pageId),
@@ -442,7 +446,7 @@ class AlasPdfViewerApp {
         if (pinnedSet.has(pinId)) {
           pinnedSlot.appendChild(node);
         } else if (pinId === 'save-copy' || pinId === 'print') {
-          savePop.appendChild(node);
+          savePop.insertBefore(node, savePop.querySelector('.pop-sep'));
         } else {
           overflowSlot.appendChild(node);
         }
@@ -809,8 +813,6 @@ class AlasPdfViewerApp {
 
       this._editingBookmarkId = null;
       this._commitBookmarkRenameFn = null;
-      this.overlay.clearSelection();
-      this.overlay.clearSlots();
 
       this.rawByteLength = incoming.byteLength;
       this.fileName = name;
@@ -917,7 +919,14 @@ class AlasPdfViewerApp {
   }
 
   _isAnyModalOpen() {
-    if (this.mathPadModal.modal || this.pageInsertModal.modal || this.organizeView.modal || this.customizeModal.modal || this.ocrModal.modal) {
+    if (
+      this.mathPadModal.modal ||
+      this.pageInsertModal.modal ||
+      this.organizeView.modal ||
+      this.customizeModal.modal ||
+      this.ocrModal.modal ||
+      this.signatureModal.modal
+    ) {
       return true;
     }
     for (const id of ['password-modal', 'stamp-modal', 'cmd-modal', 'unsaved-modal', 'trusted-folders-modal']) {
@@ -1558,7 +1567,12 @@ class AlasPdfViewerApp {
 
     // Close popovers when clicking outside
     document.addEventListener('pointerdown', (e) => {
-      if (e.target.closest('.popover-anchor') || e.target.closest('#ink-subbar') || e.target.closest('#btn-active-props')) return;
+      if (
+        e.target.closest('.popover-anchor') ||
+        e.target.closest('#ink-subbar') ||
+        e.target.closest('#btn-active-props') ||
+        e.target.closest('.tool-btn[data-tool]')
+      ) return;
       this._closeAllPopovers();
     });
 
@@ -1645,10 +1659,12 @@ class AlasPdfViewerApp {
       this._updateZoomLabel();
     });
     document.getElementById('btn-fit-width').addEventListener('click', () => {
+      this._closeAllPopovers();
       this.renderer.setScale(this.renderer.computeFitWidthScale());
       this._updateZoomLabel();
     });
     document.getElementById('btn-fit-page').addEventListener('click', () => {
+      this._closeAllPopovers();
       this.renderer.setScale(this.renderer.computeFitPageScale());
       this._updateZoomLabel();
     });
@@ -1701,11 +1717,12 @@ class AlasPdfViewerApp {
       });
     });
     document.getElementById('btn-save').addEventListener('click', () => this._saveEditableInPlace());
-    document.getElementById('btn-save-copy').addEventListener('click', () => this._saveAsNewCopy());
-    document.getElementById('btn-print').addEventListener('click', () => window.print());
-    document.getElementById('btn-cmd-palette').addEventListener('click', () => this._openCommandPalette());
+    document.getElementById('btn-save-copy').addEventListener('click', () => { this._closeAllPopovers(); this._saveAsNewCopy(); });
+    document.getElementById('btn-print').addEventListener('click', () => { this._closeAllPopovers(); window.print(); });
+    document.getElementById('btn-cmd-palette').addEventListener('click', () => { this._closeAllPopovers(); this._openCommandPalette(); });
 
     const bypass = () => {
+      this._closeAllPopovers();
       this._confirmUnsavedChanges(async () => {
         if (this.sourceUrl) {
           const resp = await chrome.runtime.sendMessage({ type: 'BYPASS_URL', url: this.sourceUrl }).catch(() => null);
@@ -1893,13 +1910,14 @@ class AlasPdfViewerApp {
 
     document.getElementById('btn-undo').addEventListener('click', () => this.store.undo());
     document.getElementById('btn-redo').addEventListener('click', () => this.store.redo());
-    document.getElementById('btn-rot-cw').addEventListener('click', () => this._rotateCurrent(90));
-    document.getElementById('btn-rot-ccw').addEventListener('click', () => this._rotateCurrent(-90));
+    document.getElementById('btn-rot-cw').addEventListener('click', () => { this._closeAllPopovers(); this._rotateCurrent(90); });
+    document.getElementById('btn-rot-ccw').addEventListener('click', () => { this._closeAllPopovers(); this._rotateCurrent(-90); });
 
     document.getElementById('btn-tool-signature').addEventListener('click', () => this.signatureModal.open());
-    document.getElementById('btn-tool-image').addEventListener('click', () => imageInput.click());
-    document.getElementById('btn-tool-stamp').addEventListener('click', () => this._openStampModal());
+    document.getElementById('btn-tool-image').addEventListener('click', () => { this._closeAllPopovers(); imageInput.click(); });
+    document.getElementById('btn-tool-stamp').addEventListener('click', () => { this._closeAllPopovers(); this._openStampModal(); });
     document.getElementById('btn-tool-organize').addEventListener('click', () => {
+      this._closeAllPopovers();
       if (this.store.pages.length) this.organizeView.open();
     });
 
@@ -2079,7 +2097,6 @@ class AlasPdfViewerApp {
     const page = this.store.pages[this.renderer.currentPage - 1];
     if (!page) return;
     this.store.rotatePages([page.id], delta);
-    this.overlay.clearSlots();
     this.renderer.rebuildSlots();
     this._renderThumbnails();
   }
@@ -2112,6 +2129,12 @@ class AlasPdfViewerApp {
           document.getElementById('stamp-modal').classList.add('hidden');
           document.getElementById('unsaved-modal')?.classList.add('hidden');
           document.getElementById('trusted-folders-modal')?.classList.add('hidden');
+          if (!document.getElementById('password-modal')?.classList.contains('hidden')) {
+            document.getElementById('pw-cancel')?.click();
+          }
+          this.customizeModal.close();
+          this.ocrModal.close();
+          this.signatureModal.close();
         }
         return;
       }
@@ -2430,6 +2453,11 @@ class AlasPdfViewerApp {
       const firstBytes = this.renderer.sourceBuffers[tplSpec.sourceDocIndex];
       this.sourceUrl = '';
       await this.loadBytes(firstBytes, 'Notebook.pdf', undefined, { markDirty: true });
+      if (this.store.pages[0]) {
+        this.store.pages[0].template = { kind, paperColor };
+        const slotEl = this.renderer.slots.get(this.store.pages[0].id)?.el;
+        if (slotEl) slotEl.dataset.paperTone = paperColor;
+      }
       if (n > 1) {
         const cachedSpec = await this.renderer.ensureTemplateSourceDoc({ kind, widthPt, heightPt, paperColor });
         const extras = Array.from({ length: n - 1 }, () => ({ ...cachedSpec }));
@@ -2479,7 +2507,6 @@ class AlasPdfViewerApp {
   }
 
   _syncAfterPageStructureChange({ focusPageId = null, fallbackIndex = null } = {}) {
-    this.overlay.clearSlots();
     this.renderer.rebuildSlots();
     const clampedIdx = Math.max(0, Math.min(this.store.pages.length - 1, fallbackIndex ?? (this.renderer.currentPage - 1)));
     const focusIdx = focusPageId ? this.store.getPageIndex(focusPageId) : -1;

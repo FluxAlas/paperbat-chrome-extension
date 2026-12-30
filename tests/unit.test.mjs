@@ -97,6 +97,7 @@ import { parseFormulaNetTokenizer, decodeFormulaNetTokens } from '../src/viewer/
 import { isLocalhostEndpoint } from '../src/viewer/ocr/engines/localBridgeEngine.js';
 import { buildSearchablePdf, extractOcrStateFromPdf, encodePdfUtf16BeHex } from '../src/viewer/ocr/searchablePdfBuilder.js';
 import { latexToSvgString, renderLatexToPng, latexToOmml } from '../src/viewer/mathRenderer.js';
+import { EditorOverlayManager } from '../src/viewer/editorOverlay.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TINY_PNG_DATA_URL =
@@ -1972,4 +1973,60 @@ test('v0.3.0 Second-Pass Audit Regression Guards', async () => {
   ]);
   assert.deepEqual(skipped, { status: 'none' });
   assert.equal(permissionCalled, false, 'Mismatched urlPrefixHint must skip permission query');
+});
+
+test('v0.3.0 Overlay Slot Lifecycle & Toolbar Tool Activation Guard', () => {
+  const vrSrc = fs.readFileSync(path.join(ROOT, 'src', 'viewer', 'virtualRenderer.js'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src', 'viewer', 'app.js'), 'utf8');
+
+  // 1) VirtualPageManager invokes onBeforeRebuildSlots() inside rebuildSlots() BEFORE clearing/registering slots
+  const rebuildStart = vrSrc.indexOf('rebuildSlots() {');
+  assert.ok(rebuildStart >= 0, 'rebuildSlots() must exist in virtualRenderer.js');
+  const rebuildBody = vrSrc.slice(rebuildStart, vrSrc.indexOf('\n  }', rebuildStart + 10));
+  const beforeIdx = rebuildBody.indexOf('this.onBeforeRebuildSlots();');
+  const clearIdx = rebuildBody.indexOf('this.slots.clear();');
+  const readyIdx = rebuildBody.indexOf('this.onSlotReady(');
+  assert.ok(beforeIdx >= 0, 'rebuildSlots() must invoke this.onBeforeRebuildSlots()');
+  assert.ok(clearIdx > beforeIdx, 'onBeforeRebuildSlots() must run before this.slots.clear()');
+  assert.ok(readyIdx > beforeIdx, 'onBeforeRebuildSlots() must run before this.onSlotReady(...)');
+
+  // 2) app.js wires onBeforeRebuildSlots -> clearSelection/clearSlots and does NOT wipe slots after openBuffer()
+  assert.match(appSrc, /onBeforeRebuildSlots:\s*\(\)\s*=>\s*\{[\s\S]*?this\.overlay\.clearSlots\(\);/);
+  const loadStart = appSrc.indexOf('async loadBytes(');
+  assert.ok(loadStart >= 0);
+  const loadBody = appSrc.slice(loadStart, appSrc.indexOf('\n  _hasAnyAnnotations()', loadStart));
+  assert.ok(loadBody.includes('await this.renderer.openBuffer('));
+  assert.equal(loadBody.includes('this.overlay.clearSlots('), false, 'loadBytes() must NOT call clearSlots() after openBuffer()');
+
+  // 3) Secondary bug guards: active tool toggle, Signature Studio modal shortcut lock, save-popover order & dark-slate page 1
+  assert.match(appSrc, /e\.target\.closest\('\.tool-btn\[data-tool\]'\)/);
+  assert.match(appSrc, /_isAnyModalOpen\(\)[\s\S]*?this\.signatureModal\.modal/);
+  assert.match(appSrc, /savePop\.insertBefore\(node,\s*savePop\.querySelector\('\.pop-sep'\)\)/);
+  assert.match(appSrc, /this\.store\.pages\[0\]\.template\s*=\s*\{\s*kind,\s*paperColor\s*\}/);
+
+  // 4) Functional EditorOverlayManager contract: clearSlots() -> registered slot -> setTool('draw') updates overlay dataset
+  const mgr = Object.create(EditorOverlayManager.prototype);
+  mgr.tool = 'select';
+  mgr.scrollContainer = { dataset: {} };
+  mgr.overlays = new Map();
+  mgr.pages = new Map();
+  mgr.selection = null;
+  mgr._activeInlineEditor = null;
+  mgr._eraserCursor = null;
+  mgr._hideEraserCursor = () => {};
+  mgr._refreshEraserCursorCss = () => {};
+  mgr._releasePageCanvases = () => {};
+  mgr.clearSelection = () => {};
+
+  mgr.clearSlots();
+  const mockOverlay = { dataset: { tool: 'select' } };
+  mgr.overlays.set('p1', mockOverlay);
+  mgr.pages.set('p1', { overlay: mockOverlay });
+  mgr.setTool('draw');
+  assert.equal(mgr.overlays.size, 1);
+  assert.equal(mockOverlay.dataset.tool, 'draw', 'setTool("draw") must update registered overlay dataset.tool');
+
+  mgr.clearSlots();
+  assert.equal(mgr.overlays.size, 0);
+  assert.equal(mgr.pages.size, 0);
 });

@@ -66,6 +66,7 @@ export class VirtualPageManager {
     pagesContainer,
     store,
     onPageChange,
+    onBeforeRebuildSlots,
     onSlotReady,
     onPageVisible,
     onPageEvict,
@@ -78,6 +79,7 @@ export class VirtualPageManager {
     this.pagesContainer = pagesContainer;
     this.store = store;
     this.onPageChange = onPageChange || (() => {});
+    this.onBeforeRebuildSlots = onBeforeRebuildSlots || (() => {});
     this.onSlotReady = onSlotReady || (() => {});
     this.onPageVisible = onPageVisible || (() => {});
     this.onPageEvict = onPageEvict || (() => {});
@@ -480,6 +482,7 @@ export class VirtualPageManager {
   rebuildSlots() {
     this.cancelAllTasks();
     this._createObserver();
+    this.onBeforeRebuildSlots();
     this.slots.clear();
     this.visibleIds.clear();
     this.lru = [];
