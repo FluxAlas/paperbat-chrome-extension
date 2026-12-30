@@ -13,6 +13,7 @@ import {
   DEFAULT_PAGE_W,
   DEFAULT_PAGE_H,
   isStrokeDot,
+  buildHorizontalHighlightStroke,
   dotCenter,
   StrokeStabilizer,
   eraseStrokes,
@@ -100,6 +101,7 @@ export class EditorOverlayManager {
     this.highlightColor = '#fde047';
     this.highlightOpacity = 0.35;
     this.highlightWidth = 16;
+    this.highlightHorizontal = false;
     this.fontSize = 15;
     this.bold = false;
     this.italic = false;
@@ -237,6 +239,10 @@ export class EditorOverlayManager {
 
   setHighlightWidth(w) {
     this.highlightWidth = Math.max(4, Math.min(60, Number(w) || 16));
+  }
+
+  setHighlightHorizontal(enabled) {
+    this.highlightHorizontal = Boolean(enabled);
   }
 
   setStabilizer(enabled, strength = this.stabilizerStrength) {
@@ -1482,10 +1488,29 @@ export class EditorOverlayManager {
     let lastClientX = startX;
     let lastClientY = startY;
     let shiftLocked = Boolean(startEvent.shiftKey && isHighlighter);
+    const horizontalMode = Boolean(isHighlighter && (this.highlightHorizontal || startEvent.shiftKey));
     const livePressureMode = usePressure && (startEvent.pointerType === 'pen' || startP !== null);
 
     const flushPreview = () => {
       drawRaf = null;
+      if (horizontalMode) {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, pxW, pxH);
+        ctx.restore();
+        const dxPt = Math.abs(lastClientX - startX) * vw;
+        if (dxPt < Math.max(2.0, sw * 0.35)) {
+          ctx.beginPath();
+          ctx.arc(startX * vw, startY * vh, startR, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          ctx.beginPath();
+          ctx.moveTo(startX * vw, startY * vh);
+          ctx.lineTo(lastClientX * vw, startY * vh);
+          ctx.stroke();
+        }
+        return;
+      }
       const pts = stabilizer.points;
       const len = pts.length;
       if (len <= drawnCount) return;
@@ -1573,6 +1598,11 @@ export class EditorOverlayManager {
     const sampleEvent = (ev) => {
       const px = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
       const pyRaw = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+      if (horizontalMode) {
+        lastClientX = px;
+        lastClientY = startY;
+        return true;
+      }
       if (isHighlighter && ev.shiftKey) shiftLocked = true;
       const py = shiftLocked ? startY : pyRaw;
       lastClientX = px;
@@ -1610,10 +1640,12 @@ export class EditorOverlayManager {
         const px = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
         const pyRaw = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
         lastClientX = px;
-        lastClientY = shiftLocked ? startY : pyRaw;
+        lastClientY = horizontalMode || shiftLocked ? startY : pyRaw;
       }
 
-      const result = stabilizer.finish({ x: lastClientX, y: lastClientY }, readPressure(ev), ev?.pointerType === 'pen');
+      const result = horizontalMode
+        ? buildHorizontalHighlightStroke(startX, startY, lastClientX, vw, vh, sw)
+        : stabilizer.finish({ x: lastClientX, y: lastClientY }, readPressure(ev), ev?.pointerType === 'pen');
       if (result.points.length >= 1) {
         const annData = {
           type: 'draw',

@@ -95,6 +95,7 @@ class AlasPdfViewerApp {
     this.highlightColor = '#fde047';
     this.highlightOpacity = 0.35;
     this.highlightWidth = 16;
+    this.highlightHorizontal = false;
     this.eraserMode = 'partial';
     this.eraserSize = 16;
     this.sourceUrl = '';
@@ -320,6 +321,7 @@ class AlasPdfViewerApp {
       highlightColor: '#fde047',
       highlightOpacity: 0.35,
       highlightWidth: 16,
+      highlightHorizontal: false,
       eraserMode: 'partial',
       eraserSize: 16,
     });
@@ -345,6 +347,7 @@ class AlasPdfViewerApp {
     this.highlightColor = stored.highlightColor || '#fde047';
     this.highlightOpacity = Math.max(0.1, Math.min(0.85, Number(stored.highlightOpacity) || 0.35));
     this.highlightWidth = Math.max(6, Math.min(40, Number(stored.highlightWidth) || 16));
+    this.highlightHorizontal = Boolean(stored.highlightHorizontal);
     this.eraserMode = stored.eraserMode === 'stroke' ? 'stroke' : 'partial';
     this.eraserSize = Math.max(1, Math.min(60, Number(stored.eraserSize) || 16));
 
@@ -353,6 +356,7 @@ class AlasPdfViewerApp {
     this.overlay.setHighlightColor(this.highlightColor);
     this.overlay.setHighlightOpacity(this.highlightOpacity);
     this.overlay.setHighlightWidth(this.highlightWidth);
+    this.overlay.setHighlightHorizontal(this.highlightHorizontal);
     this.overlay.setStabilizer(this.stabilizerEnabled, this.stabilizerStrength);
     this.overlay.setPressure(this.pressureEnabled, this.pressureSensitivity);
     this.overlay.setEraserMode(this.eraserMode);
@@ -687,6 +691,9 @@ class AlasPdfViewerApp {
     document.getElementById('lbl-hl-colors').textContent = tr.ink.hlColors;
     document.getElementById('lbl-hl-opacity').textContent = tr.ink.hlOpacity;
     document.getElementById('lbl-hl-width').textContent = tr.ink.hlWidth;
+    document.getElementById('lbl-hl-horizontal').textContent = tr.ink.hlHorizontal;
+    document.getElementById('btn-hl-horizontal-toggle').title = tr.ink.hlHorizontalTip;
+    document.getElementById('lbl-hl-horizontal-state').textContent = this.highlightHorizontal ? tr.ink.stabOn : tr.ink.stabOff;
     document.getElementById('highlight-subcontrols').title = tr.ink.hlTip;
     document.getElementById('lbl-eraser-mode').textContent = tr.ink.eraserMode;
     document.getElementById('btn-eraser-partial').textContent = tr.ink.eraserPartial;
@@ -1324,7 +1331,7 @@ class AlasPdfViewerApp {
     if (!dot || !summary) return;
     if (tool === 'highlight') {
       dot.style.background = this.highlightColor;
-      summary.textContent = `${this.highlightWidth}pt · ${Math.round(this.highlightOpacity * 100)}%`;
+      summary.textContent = `${this.highlightWidth}pt · ${Math.round(this.highlightOpacity * 100)}%${this.highlightHorizontal ? ' · ━' : ''}`;
     } else if (tool === 'eraser') {
       dot.style.background = this.eraserMode === 'stroke' ? '#f59e0b' : '#e11d48';
       summary.textContent = `${this.eraserSize.toFixed(1)}pt`;
@@ -1390,6 +1397,10 @@ class AlasPdfViewerApp {
     document.getElementById('hl-opacity').value = String(this.highlightOpacity);
     document.getElementById('hl-opacity-val').textContent = `${Math.round(this.highlightOpacity * 100)}%`;
     document.getElementById('hl-width').value = String(this.highlightWidth);
+    const hlHorizBtn = document.getElementById('btn-hl-horizontal-toggle');
+    hlHorizBtn.classList.toggle('active', this.highlightHorizontal);
+    hlHorizBtn.setAttribute('aria-pressed', String(this.highlightHorizontal));
+    document.getElementById('lbl-hl-horizontal-state').textContent = this.highlightHorizontal ? tr.ink.stabOn : tr.ink.stabOff;
     document.querySelectorAll('#hl-swatches .ink-swatch').forEach((sw) => {
       sw.classList.toggle('active', sw.dataset.hlColor.toLowerCase() === this.highlightColor.toLowerCase());
     });
@@ -1822,6 +1833,13 @@ class AlasPdfViewerApp {
       this.highlightWidth = Math.max(6, Math.min(40, Number(e.target.value) || 16));
       this.overlay.setHighlightWidth(this.highlightWidth);
       await chrome.storage.local.set({ highlightWidth: this.highlightWidth });
+      this._syncInkControls();
+    });
+
+    document.getElementById('btn-hl-horizontal-toggle').addEventListener('click', async () => {
+      this.highlightHorizontal = !this.highlightHorizontal;
+      this.overlay.setHighlightHorizontal(this.highlightHorizontal);
+      await chrome.storage.local.set({ highlightHorizontal: this.highlightHorizontal });
       this._syncInkControls();
     });
 
@@ -2382,6 +2400,7 @@ class AlasPdfViewerApp {
       { label: tr.ink.cmdEraserPartial, kbd: 'E', run: () => { this.eraserMode = 'partial'; this.overlay.setEraserMode('partial'); this.overlay.setTool('eraser'); this._syncToolButtons('eraser'); this._syncInkControls(); } },
       { label: tr.ink.cmdEraserStroke, kbd: 'E', run: () => { this.eraserMode = 'stroke'; this.overlay.setEraserMode('stroke'); this.overlay.setTool('eraser'); this._syncToolButtons('eraser'); this._syncInkControls(); } },
       { label: tr.ink.cmdToggleStabilizer, kbd: '', run: () => document.getElementById('btn-stabilizer-toggle').click() },
+      { label: tr.ink.cmdToggleHlHorizontal, kbd: '', run: () => document.getElementById('btn-hl-horizontal-toggle').click() },
       { label: tr.ink.cmdTogglePressure, kbd: '', run: () => document.getElementById('btn-pressure-toggle').click() },
       { label: tr.ink.cmdToggleFocus, kbd: 'F', run: () => this._setFocusMode(!this.focusMode) },
       { label: tr.ink.cmdToggleLowEnd, kbd: '', run: () => document.getElementById('btn-low-end').click() },

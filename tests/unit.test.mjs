@@ -39,6 +39,7 @@ import {
   PRESSURE_PRESETS,
   computePressureWidth,
   isStrokeDot,
+  buildHorizontalHighlightStroke,
   StrokeStabilizer,
   buildSvgPathD,
   eraseStrokes,
@@ -1332,8 +1333,8 @@ test('v0.2.1 Fixes: WASM CSP 3-Tier Runtime, Math Pad Zero-Latency Ink & Multi-T
   const manifest = JSON.parse(fs.readFileSync(path.join(distDir, 'manifest.json'), 'utf8'));
 
   // 1) Manifest declares extension_pages ('wasm-unsafe-eval', worker-src 'self') AND sandbox page (ocr-sandbox.html)
-  assert.equal(manifest.version, '0.3.0.0');
-  assert.equal(manifest.version_name, '0.3.0-alpha');
+  assert.equal(manifest.version, '0.3.1.0');
+  assert.equal(manifest.version_name, '0.3.1-alpha');
   assert.match(manifest.content_security_policy.extension_pages, /script-src[^;]*'wasm-unsafe-eval'/);
   assert.match(manifest.content_security_policy.extension_pages, /worker-src 'self'/);
   assert.doesNotMatch(manifest.content_security_policy.extension_pages, /worker-src[^;]*wasm-unsafe-eval/);
@@ -2029,4 +2030,81 @@ test('v0.3.0 Overlay Slot Lifecycle & Toolbar Tool Activation Guard', () => {
   mgr.clearSlots();
   assert.equal(mgr.overlays.size, 0);
   assert.equal(mgr.pages.size, 0);
+});
+
+test('v0.3.1 Horizontal Highlight Mode: LTR/RTL straight bar, tap-dot, Partial/Whole Eraser, Editable PDF round-trip & UI wiring', async () => {
+  // 1) LTR drag
+  const ltr = buildHorizontalHighlightStroke(0.1, 0.4, 0.8, 600, 800, 16);
+  assert.equal(ltr.isDot, false);
+  assert.equal(ltr.smoothed, false);
+  assert.equal(ltr.points.length, 2);
+  assert.equal(ltr.points[0].y, 0.4);
+  assert.equal(ltr.points[1].y, 0.4);
+  assert.equal(ltr.points[0].x, 0.1);
+  assert.equal(ltr.points[1].x, 0.8);
+
+  // 2) RTL drag (Persian lines)
+  const rtl = buildHorizontalHighlightStroke(0.85, 0.6, 0.2, 600, 800, 16);
+  assert.equal(rtl.isDot, false);
+  assert.equal(rtl.smoothed, false);
+  assert.equal(rtl.points.length, 2);
+  assert.equal(rtl.points[0].y, 0.6);
+  assert.equal(rtl.points[1].y, 0.6);
+  assert.equal(rtl.points[0].x, 0.85);
+  assert.equal(rtl.points[1].x, 0.2);
+
+  // 3) Short tap -> clean dot (never zero-length vector)
+  const tap = buildHorizontalHighlightStroke(0.5, 0.3, 0.502, 600, 800, 16);
+  assert.equal(tap.isDot, true);
+  assert.equal(tap.smoothed, false);
+  assert.equal(tap.points.length, 1);
+  assert.equal(tap.points[0].y, 0.3);
+
+  // 4) Eraser: partial splits horizontal bar into 2 horizontal pieces; whole-stroke removes it
+  const hlAnn = {
+    id: 'hl-horiz-1',
+    type: 'draw',
+    isHighlighter: true,
+    color: '#fde047',
+    opacity: 0.35,
+    strokeWidth: 16,
+    points: ltr.points,
+    isDot: false,
+    smoothed: false,
+  };
+  const partial = eraseStrokes([hlAnn], { x: 0.45, y: 0.38 }, { x: 0.45, y: 0.42 }, 16, 'partial', 600, 800);
+  assert.equal(partial.changed, true);
+  assert.equal(partial.annotations.length, 2);
+  for (const piece of partial.annotations) {
+    assert.ok(piece.points.every((p) => Math.abs(p.y - 0.4) < 1e-4));
+  }
+  const whole = eraseStrokes([hlAnn], { x: 0.45, y: 0.4 }, { x: 0.46, y: 0.4 }, 12, 'stroke', 600, 800);
+  assert.equal(whole.changed, true);
+  assert.equal(whole.annotations.length, 0);
+
+  // 5) Editable PDF save + reopen round-trip
+  const store = new AnnotationStore();
+  store.loadDocument([{ isBlank: true, sourceDocIndex: -1, sourcePageIndex: -1, widthPt: 600, heightPt: 800 }]);
+  const pid = store.pages[0].id;
+  store.addAnnotation(pid, { ...hlAnn, id: undefined });
+  const saved = await savePdf({ sourcePdfBuffers: [], store, editable: true });
+  const reopened = await extractEditableStateFromPdf(saved);
+  assert.equal(reopened.hasEditableState, true);
+  const restored = reopened.pages[0].annotations[0];
+  assert.equal(restored.isHighlighter, true);
+  assert.equal(restored.opacity, 0.35);
+  assert.equal(restored.points.length, 2);
+  assert.equal(restored.points[0].y, 0.4);
+  assert.equal(restored.points[1].y, 0.4);
+
+  // 6) UI, symmetric i18n, and persistence wiring
+  const viewerHtml = fs.readFileSync(path.join(ROOT, 'src', 'viewer.html'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src', 'viewer', 'app.js'), 'utf8');
+  assert.match(viewerHtml, /id="btn-hl-horizontal-toggle"/);
+  assert.match(appSrc, /highlightHorizontal/);
+  assert.match(appSrc, /setHighlightHorizontal/);
+  for (const k of ['hlHorizontal', 'hlHorizontalTip', 'cmdToggleHlHorizontal']) {
+    assert.ok(typeof STRINGS.fa.ink[k] === 'string' && STRINGS.fa.ink[k].length > 0, `Missing fa.ink.${k}`);
+    assert.ok(typeof STRINGS.en.ink[k] === 'string' && STRINGS.en.ink[k].length > 0, `Missing en.ink.${k}`);
+  }
 });

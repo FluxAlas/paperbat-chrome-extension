@@ -107,6 +107,31 @@ export function isStrokeDot(points, vw = DEFAULT_PAGE_W, vh = DEFAULT_PAGE_H, st
   return totalLen < thresh || maxSpread < thresh * 0.8;
 }
 
+/**
+ * Builds a pure straight horizontal highlighter stroke locked to `startY`.
+ * Works identically for LTR English and RTL Persian drags, and emits a clean
+ * single-point dot (never a zero-length vector) when tapped without dragging.
+ */
+export function buildHorizontalHighlightStroke(
+  startX,
+  startY,
+  endX,
+  vw = DEFAULT_PAGE_W,
+  vh = DEFAULT_PAGE_H,
+  strokeWidth = 16
+) {
+  const clamp01 = (v) => Math.max(0, Math.min(1, Number(v) || 0));
+  const sx = clamp01(startX);
+  const ex = clamp01(endX);
+  const sy = clamp01(startY);
+  const dxPt = Math.abs(ex - sx) * (Number(vw) || DEFAULT_PAGE_W);
+  const minDragPt = Math.max(2.0, (Number(strokeWidth) || 16) * 0.35);
+  if (dxPt < minDragPt) {
+    return { points: [{ x: sx, y: sy }], isDot: true, smoothed: false };
+  }
+  return { points: [{ x: sx, y: sy }, { x: ex, y: sy }], isDot: false, smoothed: false };
+}
+
 export function dotCenter(points) {
   if (!Array.isArray(points) || points.length === 0) return { x: 0.5, y: 0.5 };
   let sx = 0;
