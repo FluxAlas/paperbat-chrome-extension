@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "AlasPDF (based on Paperbat)",
   "short_name": "AlasPDF",
-  "version": "0.3.1.0",
-  "version_name": "0.3.1-alpha",
+  "version": "0.3.2.0",
+  "version_name": "0.3.2-alpha",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAo6ZYH9glY/+ZRXXdHbkvIPHBWjcO5Seglj3Cv8P5RN7cRiZQHFQ3T1HG4LFByZbUMLXzgz9PZf3gJwEvm2ZZhzrFjSDvUhtJYbQr45U0P0MGONKi5lJGw+VUyo4kQ8+WeJNvCtH8Yk+MydMgmIwRXj1l2geMgTHArc2gYgPs0ySzo6CJAkatVw5LHGYh2NAcBD18WQgKpViF4k/4dfpdEqHfWWCWtY3jOE6mhXMRfhkf1ikQyrVMPl08VPs3aVd0SxT+VX7osbA7OYY9Bisy5Dm5+zJvszb6wbKEIAhx3CSqAjy+S3A4pEFRsiJ0ULZ35XpEXVHw4+to270SnoMv7wIDAQAB",
   "description": "Standalone lightweight 60fps PDF Reader & Vector Stylus Editor for Google Chrome (based on Paperbat).",
   "permissions": [

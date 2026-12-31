@@ -86,6 +86,7 @@ class AlasPdfViewerApp {
     this.paperInvert = false;
     this.lowEndMode = false;
     this.focusMode = false;
+    this._enteredNativeFullscreen = false;
     this.stabilizerEnabled = true;
     this.stabilizerStrength = 'very_low';
     this.pressureEnabled = true;
@@ -438,6 +439,19 @@ class AlasPdfViewerApp {
       editBtn.setAttribute('aria-pressed', String(Boolean(this.toolbarConfig.editBarOpen)));
     }
 
+    const fTbBtn = document.getElementById('btn-focus-tb-toggle');
+    if (fTbBtn) {
+      const show = Boolean(this.toolbarConfig.focusShowToolbar);
+      fTbBtn.classList.toggle('active', show);
+      fTbBtn.setAttribute('aria-pressed', String(show));
+    }
+    const fPos = this.toolbarConfig.focusToolbarPos || 'top';
+    document.querySelectorAll('[data-focus-pos]').forEach((b) => {
+      const active = b.dataset.focusPos === fPos;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
+    });
+
     // Reparent pinnable topbar actions cleanly between #topbar-pinned-slot and their menu homes
     const pinnedSlot = document.getElementById('topbar-pinned-slot');
     const overflowSlot = document.getElementById('overflow-items-slot');
@@ -581,7 +595,18 @@ class AlasPdfViewerApp {
 
     const setTxt = (id, val) => { const el = document.getElementById(id); if (el && val !== undefined) el.textContent = val; };
     setTxt('lbl-low-end', tr.lowEndLabel);
-    setTxt('lbl-exit-focus', tr.focusShowToolbar);
+    setTxt('lbl-exit-focus', tr.focusExitFullscreen);
+    setTxt('lbl-focus-tb-toggle', tr.focusToggleToolbar);
+    const hideTbBtn = document.getElementById('btn-editbar-focus-hide');
+    if (hideTbBtn) hideTbBtn.title = tr.focusHideToolbar;
+    const exitFsBtn = document.getElementById('btn-editbar-exit-focus');
+    if (exitFsBtn) exitFsBtn.title = tr.focusExitFullscreen;
+    const focusTbBtn = document.getElementById('btn-focus-tb-toggle');
+    if (focusTbBtn) focusTbBtn.title = tr.focusShowToolbarOpt;
+    const posTitleMap = { top: tr.focusPosTop, left: tr.focusPosLeft, right: tr.focusPosRight };
+    document.querySelectorAll('[data-focus-pos]').forEach((b) => {
+      if (posTitleMap[b.dataset.focusPos]) b.title = posTitleMap[b.dataset.focusPos];
+    });
     setTxt('btn-fit-width', tr.fitWidth);
     setTxt('btn-fit-page', tr.fitPage);
     setTxt('btn-save', tr.save);
@@ -1698,6 +1723,24 @@ class AlasPdfViewerApp {
     });
     document.getElementById('btn-focus-mode').addEventListener('click', () => this._setFocusMode(!this.focusMode));
     document.getElementById('btn-exit-focus').addEventListener('click', () => this._setFocusMode(false));
+    document.getElementById('btn-focus-tb-toggle')?.addEventListener('click', () => {
+      this._setFocusToolbarVisible(!this.toolbarConfig.focusShowToolbar);
+    });
+    document.getElementById('btn-editbar-focus-hide')?.addEventListener('click', () => {
+      this._setFocusToolbarVisible(false);
+    });
+    document.getElementById('btn-editbar-exit-focus')?.addEventListener('click', () => {
+      this._setFocusMode(false);
+    });
+    document.querySelectorAll('[data-focus-pos]').forEach((btn) => {
+      btn.addEventListener('click', () => this._setFocusToolbarPos(btn.dataset.focusPos));
+    });
+    document.addEventListener('fullscreenchange', () => {
+      if (!document.fullscreenElement && this._enteredNativeFullscreen && this.focusMode) {
+        this._enteredNativeFullscreen = false;
+        this._setFocusMode(false);
+      }
+    });
     document.querySelectorAll('[data-focus-tool]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tool = btn.dataset.focusTool;
@@ -2403,6 +2446,10 @@ class AlasPdfViewerApp {
       { label: tr.ink.cmdToggleHlHorizontal, kbd: '', run: () => document.getElementById('btn-hl-horizontal-toggle').click() },
       { label: tr.ink.cmdTogglePressure, kbd: '', run: () => document.getElementById('btn-pressure-toggle').click() },
       { label: tr.ink.cmdToggleFocus, kbd: 'F', run: () => this._setFocusMode(!this.focusMode) },
+      { label: tr.ink.cmdToggleFocusToolbar, kbd: '', run: () => this._setFocusToolbarVisible(!this.toolbarConfig.focusShowToolbar) },
+      { label: tr.ink.cmdFocusPosTop, kbd: '', run: () => this._setFocusToolbarPos('top') },
+      { label: tr.ink.cmdFocusPosLeft, kbd: '', run: () => this._setFocusToolbarPos('left') },
+      { label: tr.ink.cmdFocusPosRight, kbd: '', run: () => this._setFocusToolbarPos('right') },
       { label: tr.ink.cmdToggleLowEnd, kbd: '', run: () => document.getElementById('btn-low-end').click() },
       { label: tr.tools.signature, kbd: '', run: () => this.signatureModal.open() },
       { label: tr.tools.find, kbd: 'Ctrl+F', run: () => document.getElementById('btn-find').click() },
@@ -3064,12 +3111,35 @@ class AlasPdfViewerApp {
     }
     if (next) {
       if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
-        document.documentElement.requestFullscreen().catch(() => {});
+        document.documentElement.requestFullscreen()
+          .then(() => { this._enteredNativeFullscreen = true; })
+          .catch(() => { this._enteredNativeFullscreen = false; });
       }
       this.toast(getStrings(this.lang).focusEnteredToast, 'ok');
-    } else if (document.fullscreenElement && document.exitFullscreen) {
-      document.exitFullscreen().catch(() => {});
+    } else {
+      this._enteredNativeFullscreen = false;
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      }
     }
+  }
+
+  async _setFocusToolbarVisible(visible) {
+    this.toolbarConfig = await saveToolbarConfig({
+      ...this.toolbarConfig,
+      focusShowToolbar: Boolean(visible),
+    });
+    this._applyToolbarConfig();
+  }
+
+  async _setFocusToolbarPos(pos) {
+    if (!['top', 'left', 'right'].includes(pos)) return;
+    this.toolbarConfig = await saveToolbarConfig({
+      ...this.toolbarConfig,
+      focusToolbarPos: pos,
+      focusShowToolbar: true,
+    });
+    this._applyToolbarConfig();
   }
 
   async _runRegionOcr(pageId, rectNorm) {

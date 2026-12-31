@@ -72,10 +72,15 @@ export class CustomizeToolbarModal {
                 <label id="ct-lbl-accent"></label>
                 <div class="ct-accent-row" id="ct-accent-row"></div>
               </div>
+              <div class="ct-field">
+                <label id="ct-lbl-focus-pos"></label>
+                <div class="seg-group" id="ct-focus-pos-group"></div>
+              </div>
             </div>
             <div class="ct-switches-row">
               <label class="check-row"><input type="checkbox" id="ct-quick-pens" /> <span id="ct-lbl-quickpens"></span></label>
               <label class="check-row"><input type="checkbox" id="ct-autohide" /> <span id="ct-lbl-autohide"></span></label>
+              <label class="check-row"><input type="checkbox" id="ct-focus-show-tb" /> <span id="ct-lbl-focus-show"></span></label>
             </div>
           </section>
 
@@ -112,8 +117,10 @@ export class CustomizeToolbarModal {
     modal.querySelector('#ct-lbl-props').textContent = ct.propsMode;
     modal.querySelector('#ct-lbl-surface').textContent = ct.surface;
     modal.querySelector('#ct-lbl-accent').textContent = ct.accent;
+    modal.querySelector('#ct-lbl-focus-pos').textContent = tr.focusPosOpt;
     modal.querySelector('#ct-lbl-quickpens').textContent = ct.quickPens;
     modal.querySelector('#ct-lbl-autohide').textContent = ct.autoHide;
+    modal.querySelector('#ct-lbl-focus-show').textContent = tr.focusShowToolbarOpt;
     modal.querySelector('#ct-lbl-pins').textContent = ct.pinnedHeading;
     modal.querySelector('#ct-lbl-tools').textContent = ct.toolsHeading;
     modal.querySelector('#ct-btn-reset').textContent = ct.restoreDefaults;
@@ -185,6 +192,11 @@ export class CustomizeToolbarModal {
       ['glass', ct.surfGlass],
       ['solid', ct.surfSolid],
     ], 'surface');
+    buildSeg('#ct-focus-pos-group', [
+      ['left', tr.focusPosLeft],
+      ['top', tr.focusPosTop],
+      ['right', tr.focusPosRight],
+    ], 'focusToolbarPos');
 
     // Accent swatches
     const accentRow = modal.querySelector('#ct-accent-row');
@@ -202,8 +214,10 @@ export class CustomizeToolbarModal {
     // Toggles
     const qpCheck = modal.querySelector('#ct-quick-pens');
     const ahCheck = modal.querySelector('#ct-autohide');
+    const fTbCheck = modal.querySelector('#ct-focus-show-tb');
     qpCheck.addEventListener('change', () => commit({ ...cfg, quickPens: qpCheck.checked }));
     ahCheck.addEventListener('change', () => commit({ ...cfg, autoHide: ahCheck.checked }));
+    fTbCheck.addEventListener('change', () => commit({ ...cfg, focusShowToolbar: fTbCheck.checked }));
 
     // Layer 3: Pinned Topbar items
     const pinLabels = ct.pinNames || {};
@@ -256,9 +270,11 @@ export class CustomizeToolbarModal {
       modal.querySelectorAll('#ct-density-group .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.val === cfg.density));
       modal.querySelectorAll('#ct-props-group .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.val === cfg.propsMode));
       modal.querySelectorAll('#ct-surface-group .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.val === cfg.surface));
+      modal.querySelectorAll('#ct-focus-pos-group .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.val === cfg.focusToolbarPos));
       accentRow.querySelectorAll('.ct-accent-sw').forEach((s) => s.classList.toggle('active', s.dataset.accent === cfg.accent));
       qpCheck.checked = Boolean(cfg.quickPens);
       ahCheck.checked = Boolean(cfg.autoHide);
+      fTbCheck.checked = Boolean(cfg.focusShowToolbar);
       pinsGrid.querySelectorAll('input[data-pin-id]').forEach((cb) => {
         cb.checked = cfg.pinnedTopbar.includes(cb.dataset.pinId);
       });

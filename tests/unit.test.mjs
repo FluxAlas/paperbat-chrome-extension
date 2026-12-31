@@ -69,6 +69,7 @@ import {
   createDefaultToolbarConfig,
   normalizeToolbarConfig,
   applyPresetToConfig,
+  applyToolbarConfigToDom,
 } from '../src/viewer/toolbarConfig.js';
 import {
   normalizePersianText,
@@ -370,7 +371,7 @@ test('Built dist/ bundle is 100% standalone, rebranded to AlasPDF, and CSP-compl
   assert.match(viewerHtml, /id="btn-focus-mode"/i, 'Missing Fullscreen Writing Mode button');
   assert.match(viewerHtml, /id="focus-hover-zone"/i, 'Missing hover reveal zone for Fullscreen Writing Mode');
   assert.match(viewerHtml, /id="btn-exit-focus"/i, 'Missing Show Toolbar restore button inside hover bar');
-  assert.match(viewerCss, /\.studio-root\.focus-mode\s+\.focus-hover-zone:hover/, 'Missing CSS hover reveal rule for Fullscreen Writing Mode');
+  assert.match(viewerCss, /\.studio-root\.focus-mode(?:\[data-focus-toolbar="hide"\])?\s+\.focus-hover-zone:hover/, 'Missing CSS hover reveal rule for Fullscreen Writing Mode');
   assert.match(viewerCss, /cursor:\s*var\(--eraser-cursor/, 'Eraser must use zero-latency hardware SVG cursor CSS variable');
   assert.match(viewerCss, /\[data-perf="low"\]/, 'viewer.css must define [data-perf="low"] Low-End Mode overrides');
 });
@@ -1333,8 +1334,8 @@ test('v0.2.1 Fixes: WASM CSP 3-Tier Runtime, Math Pad Zero-Latency Ink & Multi-T
   const manifest = JSON.parse(fs.readFileSync(path.join(distDir, 'manifest.json'), 'utf8'));
 
   // 1) Manifest declares extension_pages ('wasm-unsafe-eval', worker-src 'self') AND sandbox page (ocr-sandbox.html)
-  assert.equal(manifest.version, '0.3.1.0');
-  assert.equal(manifest.version_name, '0.3.1-alpha');
+  assert.equal(manifest.version, '0.3.2.0');
+  assert.equal(manifest.version_name, '0.3.2-alpha');
   assert.match(manifest.content_security_policy.extension_pages, /script-src[^;]*'wasm-unsafe-eval'/);
   assert.match(manifest.content_security_policy.extension_pages, /worker-src 'self'/);
   assert.doesNotMatch(manifest.content_security_policy.extension_pages, /worker-src[^;]*wasm-unsafe-eval/);
@@ -2107,4 +2108,87 @@ test('v0.3.1 Horizontal Highlight Mode: LTR/RTL straight bar, tap-dot, Partial/W
     assert.ok(typeof STRINGS.fa.ink[k] === 'string' && STRINGS.fa.ink[k].length > 0, `Missing fa.ink.${k}`);
     assert.ok(typeof STRINGS.en.ink[k] === 'string' && STRINGS.en.ink[k].length > 0, `Missing en.ink.${k}`);
   }
+});
+
+test('v0.3.2 Fullscreen Toolbar Visibility & Top/Left/Right Positioning', () => {
+  // 1) Defaults in toolbarConfig
+  const def = createDefaultToolbarConfig();
+  assert.equal(def.focusShowToolbar, false);
+  assert.equal(def.focusToolbarPos, 'top');
+
+  // 2) Normalization accepts valid values and safely falls back on invalid ones
+  const leftCfg = normalizeToolbarConfig({ focusShowToolbar: true, focusToolbarPos: 'left' });
+  assert.equal(leftCfg.focusShowToolbar, true);
+  assert.equal(leftCfg.focusToolbarPos, 'left');
+  const rightCfg = normalizeToolbarConfig({ focusShowToolbar: true, focusToolbarPos: 'right' });
+  assert.equal(rightCfg.focusToolbarPos, 'right');
+  const badCfg = normalizeToolbarConfig({ focusShowToolbar: 'yes', focusToolbarPos: 'bottom' });
+  assert.equal(badCfg.focusShowToolbar, false);
+  assert.equal(badCfg.focusToolbarPos, 'top');
+  const badCfg2 = normalizeToolbarConfig({ focusToolbarPos: 'invalid' });
+  assert.equal(badCfg2.focusToolbarPos, 'top');
+
+  // 3) Presets preserve user's fullscreen toolbar preferences
+  const withPrefs = normalizeToolbarConfig({ ...def, focusShowToolbar: true, focusToolbarPos: 'right' });
+  const afterPreset = applyPresetToConfig(withPrefs, 'classic');
+  assert.equal(afterPreset.focusShowToolbar, true);
+  assert.equal(afterPreset.focusToolbarPos, 'right');
+
+  // 4) applyToolbarConfigToDom reflects dataset.focusToolbar and dataset.focusTbPos
+  const styleProps = {};
+  const mockRoot = {
+    dataset: {},
+    ownerDocument: {
+      documentElement: {
+        style: { setProperty: (k, v) => { styleProps[k] = v; } },
+      },
+    },
+  };
+  applyToolbarConfigToDom(mockRoot, leftCfg);
+  assert.equal(mockRoot.dataset.focusToolbar, 'show');
+  assert.equal(mockRoot.dataset.focusTbPos, 'left');
+  applyToolbarConfigToDom(mockRoot, { ...leftCfg, focusShowToolbar: false });
+  assert.equal(mockRoot.dataset.focusToolbar, 'hide');
+
+  // 5) HTML markup, physical CSS docking, symmetric i18n, Customize modal & app.js wiring
+  const html = fs.readFileSync(path.join(ROOT, 'src', 'viewer.html'), 'utf8');
+  const css = fs.readFileSync(path.join(ROOT, 'src', 'viewer.css'), 'utf8');
+  const customizeSrc = fs.readFileSync(path.join(ROOT, 'src', 'viewer', 'customizeToolbarModal.js'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src', 'viewer', 'app.js'), 'utf8');
+
+  for (const id of ['btn-focus-tb-toggle', 'focus-editbar-controls', 'btn-editbar-focus-hide', 'btn-editbar-exit-focus']) {
+    assert.match(html, new RegExp(`id="${id}"`), `viewer.html missing #${id}`);
+  }
+  for (const pos of ['top', 'left', 'right']) {
+    assert.match(html, new RegExp(`data-focus-pos="${pos}"`), `viewer.html missing data-focus-pos="${pos}"`);
+  }
+
+  assert.match(css, /\.studio-root\.focus-mode\[data-focus-toolbar="show"\]/);
+  assert.match(css, /\[data-focus-tb-pos="left"\][\s\S]*?left:\s*10px/);
+  assert.match(css, /\[data-focus-tb-pos="right"\][\s\S]*?right:\s*10px/);
+
+  const topKeys = [
+    'focusExitFullscreen',
+    'focusToggleToolbar',
+    'focusHideToolbar',
+    'focusPosTop',
+    'focusPosLeft',
+    'focusPosRight',
+    'focusShowToolbarOpt',
+    'focusPosOpt',
+  ];
+  for (const k of topKeys) {
+    assert.ok(typeof STRINGS.fa[k] === 'string' && STRINGS.fa[k].length > 0, `Missing STRINGS.fa.${k}`);
+    assert.ok(typeof STRINGS.en[k] === 'string' && STRINGS.en[k].length > 0, `Missing STRINGS.en.${k}`);
+  }
+  for (const k of ['cmdToggleFocusToolbar', 'cmdFocusPosTop', 'cmdFocusPosLeft', 'cmdFocusPosRight']) {
+    assert.ok(typeof STRINGS.fa.ink[k] === 'string' && STRINGS.fa.ink[k].length > 0, `Missing STRINGS.fa.ink.${k}`);
+    assert.ok(typeof STRINGS.en.ink[k] === 'string' && STRINGS.en.ink[k].length > 0, `Missing STRINGS.en.ink.${k}`);
+  }
+
+  assert.match(customizeSrc, /id="ct-focus-show-tb"/);
+  assert.match(customizeSrc, /id="ct-focus-pos-group"/);
+  assert.match(appSrc, /_setFocusToolbarVisible\s*\(/);
+  assert.match(appSrc, /_setFocusToolbarPos\s*\(/);
+  assert.match(appSrc, /fullscreenchange/);
 });

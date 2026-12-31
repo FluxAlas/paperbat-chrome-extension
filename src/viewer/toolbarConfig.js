@@ -121,6 +121,8 @@ export function createDefaultToolbarConfig() {
     hiddenTools: [],
     toolOrder: [...ALL_TOOL_IDS],
     penSlots: DEFAULT_QUICK_PENS.map((s) => ({ ...s })),
+    focusShowToolbar: false,
+    focusToolbarPos: 'top',
   };
 }
 
@@ -138,6 +140,8 @@ export function normalizeToolbarConfig(raw) {
   const quickPens = typeof raw.quickPens === 'boolean' ? raw.quickPens : base.quickPens;
   const autoHide = typeof raw.autoHide === 'boolean' ? raw.autoHide : base.autoHide;
   const editBarOpen = typeof raw.editBarOpen === 'boolean' ? raw.editBarOpen : base.editBarOpen;
+  const focusShowToolbar = typeof raw.focusShowToolbar === 'boolean' ? raw.focusShowToolbar : base.focusShowToolbar;
+  const focusToolbarPos = ['top', 'left', 'right'].includes(raw.focusToolbarPos) ? raw.focusToolbarPos : base.focusToolbarPos;
 
   const pinnedTopbar = Array.isArray(raw.pinnedTopbar)
     ? [...new Set(raw.pinnedTopbar.filter((id) => PINNABLE_TOPBAR_ITEMS.includes(id)))]
@@ -174,6 +178,8 @@ export function normalizeToolbarConfig(raw) {
     accent,
     autoHide,
     editBarOpen,
+    focusShowToolbar,
+    focusToolbarPos,
     pinnedTopbar,
     hiddenTools,
     toolOrder,
@@ -203,6 +209,8 @@ export function applyToolbarConfigToDom(rootEl, config, lowEndMode = false) {
   rootEl.dataset.tbQuickPens = cfg.quickPens ? 'on' : 'off';
   rootEl.dataset.tbEditOpen = cfg.editBarOpen ? '1' : '0';
   rootEl.dataset.tbAutohide = cfg.autoHide ? '1' : '0';
+  rootEl.dataset.focusToolbar = cfg.focusShowToolbar ? 'show' : 'hide';
+  rootEl.dataset.focusTbPos = cfg.focusToolbarPos;
   rootEl.dataset.accent = cfg.accent;
 
   const acc = ACCENT_PRESETS[cfg.accent] || ACCENT_PRESETS.blue;
